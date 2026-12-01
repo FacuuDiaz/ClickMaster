@@ -162,32 +162,111 @@ export interface PageResult<T> {
   nextCursor: string | null;
 }
 
+// Todos los outcomes posibles (para el filtro por resultado exacto).
+export const OUTCOMES = Object.values(OUTCOME_GROUPS).flat() as string[];
+
+/**
+ * Filtros de busqueda de los listados. Los de contenido (name, text, number)
+ * miran sms_content: se resuelven con un JOIN por PRIMARY KEY recorriendo el
+ * indice de fecha del rango (STRAIGHT_JOIN), sin indices nuevos en
+ * sms_content (tabla de produccion). Por eso siempre van acotados al rango.
+ */
+export interface ListFilters {
+  // Cliente o remitente (contiene).
+  name?: string;
+  // Texto del SMS (contiene).
+  text?: string;
+  // id de sms_content, numero de destino (dnis, termina en) o message id exacto.
+  number?: string;
+  // Resultado exacto (http_4xx, timeout...).
+  outcome?: string;
+  // Solo verificaciones: codigo HTTP exacto ("404") o familia ("4xx").
+  http?: string;
+}
+
+function likeArg(value: string, mode: "contains" | "endsWith"): string {
+  const escaped = value.replace(/[\\%_]/g, (c) => `\\${c}`);
+  return mode === "contains" ? `%${escaped}%` : `%${escaped}`;
+}
+
+/** Condiciones sobre sms_content (alias c). Vacio = no hace falta el JOIN. */
+function contentWhere(f: ListFilters): { where: string[]; args: unknown[] } {
+  const where: string[] = [];
+  const args: unknown[] = [];
+  if (f.name) {
+    where.push("(c.client LIKE ? OR c.sender_name LIKE ?)");
+    args.push(likeArg(f.name, "contains"), likeArg(f.name, "contains"));
+  }
+  if (f.text) {
+    where.push("c.text LIKE ?");
+    args.push(likeArg(f.text, "contains"));
+  }
+  if (f.number) {
+    const alts = ["c.dnis LIKE ?", "c.client_message_id = ?", "c.vendor_message_id = ?"];
+    const altArgs: unknown[] = [likeArg(f.number, "endsWith"), f.number, f.number];
+    if (/^\d{1,19}$/.test(f.number)) {
+      alts.unshift("c.id = ?");
+      altArgs.unshift(f.number);
+    }
+    where.push(`(${alts.join(" OR ")})`);
+    args.push(...altArgs);
+  }
+  return { where, args };
+}
+
+/** "404" -> exacto; "4xx" -> rango de la familia. null si no es valido. */
+export function httpRange(value: string): [number, number] | null {
+  const m = /^([1-5])(\d\d|xx)$/i.exec(value.trim());
+  if (!m) return null;
+  if (m[2].toLowerCase() === "xx") return [Number(m[1]) * 100, Number(m[1]) * 100 + 99];
+  const code = Number(value);
+  return [code, code];
+}
+
 export async function listChecks(params: {
   from: Date;
   to: Date;
   group?: OutcomeGroup;
+  filters?: ListFilters;
   cursor?: Cursor;
   limit: number;
 }): Promise<PageResult<Record<string, unknown>>> {
-  const where = ["checked_at >= ?", "checked_at < ?"];
+  const f = params.filters ?? {};
+  const where = ["k.checked_at >= ?", "k.checked_at < ?"];
   const args: unknown[] = [params.from, params.to];
   if (params.group) {
     where.push(
       params.group === "indeterminado"
-        ? "(outcome = 'indeterminado' OR outcome IS NULL)"
-        : `outcome IN (${list(OUTCOME_GROUPS[params.group])})`
+        ? "(k.outcome = 'indeterminado' OR k.outcome IS NULL)"
+        : `k.outcome IN (${list(OUTCOME_GROUPS[params.group])})`
     );
   }
+  if (f.outcome) {
+    where.push("k.outcome = ?");
+    args.push(f.outcome);
+  }
+  const http = f.http ? httpRange(f.http) : null;
+  if (http) {
+    where.push("k.http_status BETWEEN ? AND ?");
+    args.push(http[0], http[1]);
+  }
+  const content = contentWhere(f);
+  where.push(...content.where);
+  args.push(...content.args);
   if (params.cursor) {
-    where.push("(checked_at < ? OR (checked_at = ? AND id < ?))");
+    where.push("(k.checked_at < ? OR (k.checked_at = ? AND k.id < ?))");
     args.push(params.cursor.at, params.cursor.at, params.cursor.id);
   }
+  // Con filtros de contenido se recorre el rango por fecha y se mira cada SMS
+  // por PRIMARY KEY (STRAIGHT_JOIN: que MySQL no arranque por sms_content).
+  const join = content.where.length > 0 ? "STRAIGHT_JOIN sms_content c ON c.id = k.sms_content_id" : "";
   const [rows] = await reportsPool.query<RowDataPacket[]>(
-    `SELECT id, processing_id, sms_content_id, attempt, outcome, http_status, response_time_ms,
-            link, final_url, redirects, checked_at, error_message
-       FROM sms_link_checks FORCE INDEX (idx_checked_at)
+    `SELECT k.id, k.processing_id, k.sms_content_id, k.attempt, k.outcome, k.http_status, k.response_time_ms,
+            k.link, k.final_url, k.redirects, k.checked_at, k.error_message
+       FROM sms_link_checks k FORCE INDEX (idx_checked_at)
+       ${join}
       WHERE ${where.join(" AND ")}
-      ORDER BY checked_at DESC, id DESC
+      ORDER BY k.checked_at DESC, k.id DESC
       LIMIT ?`,
     [...args, params.limit + 1]
   );
@@ -218,9 +297,11 @@ export async function listSms(params: {
   status?: string;
   // id de politica, o "ninguna" para los que tomaron el porcentaje por defecto.
   policy?: number | "ninguna";
+  filters?: ListFilters;
   cursor?: Cursor;
   limit: number;
 }): Promise<PageResult<Record<string, unknown>>> {
+  const f = params.filters ?? {};
   const where = ["p.created_at >= ?", "p.created_at < ?"];
   const args: unknown[] = [params.from, params.to];
   if (params.status) {
@@ -233,17 +314,27 @@ export async function listSms(params: {
     where.push("p.policy_id = ?");
     args.push(params.policy);
   }
+  if (f.outcome) {
+    where.push("p.last_outcome = ?");
+    args.push(f.outcome);
+  }
+  const content = contentWhere(f);
+  where.push(...content.where);
+  args.push(...content.args);
   if (params.cursor) {
     where.push("(p.created_at < ? OR (p.created_at = ? AND p.id < ?))");
     args.push(params.cursor.at, params.cursor.at, params.cursor.id);
   }
-  // El JOIN a sms_content es por PRIMARY KEY y solo para las filas de la pagina.
+  // El JOIN a sms_content es por PRIMARY KEY. Sin filtros de contenido solo
+  // se hace para las filas de la pagina; con filtros, STRAIGHT_JOIN para que
+  // MySQL no lo convierta en un recorrido de sms_content.
+  const join = content.where.length > 0 ? "STRAIGHT_JOIN" : "LEFT JOIN";
   const [rows] = await reportsPool.query<RowDataPacket[]>(
     `SELECT p.id, p.sms_content_id, p.status, p.skip_reason, p.policy_id, p.attempts, p.clicks, p.last_outcome,
             p.last_error, p.edr_date, p.created_at, p.finished_at,
-            c.client, c.sender_name, c.status AS sms_status, LEFT(c.text, 300) AS text
+            c.client, c.sender_name, c.dnis, c.status AS sms_status, LEFT(c.text, 300) AS text
        FROM sms_processing p FORCE INDEX (idx_created_at)
-       LEFT JOIN sms_content c ON c.id = p.sms_content_id
+       ${join} sms_content c ON c.id = p.sms_content_id
       WHERE ${where.join(" AND ")}
       ORDER BY p.created_at DESC, p.id DESC
       LIMIT ?`,
@@ -264,6 +355,7 @@ export async function listSms(params: {
     finishedAt: r.finished_at,
     client: r.client,
     sender: r.sender_name,
+    dnis: r.dnis,
     smsStatus: r.sms_status,
     text: r.text,
   }));

@@ -318,9 +318,38 @@
               <span class="form-row" style="margin:0">
                 <select id="tbl-filter" aria-label="Filtrar"></select>
                 <select id="tbl-policy" aria-label="Filtrar por politica" hidden></select>
+                <button class="btn" type="button" id="sf-toggle" aria-expanded="false" aria-controls="sf-form">Filtros <span class="badge" id="sf-count" hidden></span></button>
               </span>
               <span class="range-label" id="tbl-info"></span>
             </div>
+            <ul class="chips" id="sf-chips" aria-label="Filtros activos" hidden></ul>
+            <form class="sf" id="sf-form" hidden>
+              <div class="sf-range">
+                <span class="muted">Rango</span>
+                <div class="seg" id="sf-days">
+                  <button type="button" data-days="today" aria-pressed="false">Hoy</button>
+                  <button type="button" data-days="yesterday" aria-pressed="false">Ayer</button>
+                  <button type="button" data-days="7" aria-pressed="false">7 dias</button>
+                  <button type="button" data-days="30" aria-pressed="false">30 dias</button>
+                </div>
+                <input type="datetime-local" id="sf-from" aria-label="Desde">
+                <span class="range-label">a</span>
+                <input type="datetime-local" id="sf-to" aria-label="Hasta">
+              </div>
+              <div class="fields">
+                <label class="field">Cliente o remitente<input type="search" id="sf-name" maxlength="100" placeholder="contiene…" autocomplete="off"></label>
+                <label class="field">Texto del SMS<input type="search" id="sf-text" maxlength="100" placeholder="contiene…" autocomplete="off"></label>
+                <label class="field">Numero o ID<input type="search" id="sf-number" maxlength="64" placeholder="destino, id o message id" autocomplete="off"></label>
+                <label class="field">Resultado exacto<select id="sf-outcome"></select></label>
+                <label class="field" id="sf-http-field">Codigo HTTP<input type="text" id="sf-http" maxlength="3" placeholder="404 o 4xx" autocomplete="off" inputmode="text"></label>
+              </div>
+              <p class="muted sf-hint">Vacio = el rango de arriba. Buscar por nombre, texto o numero recorre todo el rango: con rangos largos puede tardar.</p>
+              <div class="form-row">
+                <button class="btn primary" type="submit">Aplicar</button>
+                <button class="btn" type="button" id="sf-clear">Limpiar</button>
+                <span class="sf-error" id="sf-error" role="alert" hidden></span>
+              </div>
+            </form>
             <div class="tbl-wrap" id="tbl"></div>
             <div class="pager">
               <span id="page-label">Pagina 1</span>

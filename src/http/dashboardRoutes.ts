@@ -12,6 +12,9 @@ import {
   listSms,
   queueSnapshot,
   OUTCOME_GROUPS,
+  OUTCOMES,
+  httpRange,
+  type ListFilters,
   type ChecksBucket,
   type IngestBucket,
 } from "../db/dashboardRepo";
@@ -65,14 +68,41 @@ const pageQuery = {
   limit: z.coerce.number().int().min(1).max(100).default(25),
 };
 
+// Busqueda en los listados (Reportes -> Registros). Vacio = sin filtro.
+const searchText = z.string().trim().max(100).optional().transform((v) => v || undefined);
+const searchQuery = {
+  name: searchText,
+  text: searchText,
+  number: z
+    .string()
+    .trim()
+    .max(64)
+    .regex(/^[\w.+:-]*$/, "number: solo digitos, letras, + . : - _")
+    .optional()
+    .transform((v) => v || undefined),
+  outcome: z.enum(OUTCOMES as [string, ...string[]]).optional(),
+};
+
+function filtersOf(q: ListFilters): ListFilters {
+  return { name: q.name, text: q.text, number: q.number, outcome: q.outcome, http: q.http };
+}
+
 const checksQuery = z.object({
   group: z.enum(Object.keys(OUTCOME_GROUPS) as [string, ...string[]]).optional(),
+  ...searchQuery,
+  http: z
+    .string()
+    .trim()
+    .optional()
+    .transform((v) => v || undefined)
+    .refine((v) => v === undefined || httpRange(v) !== null, "http: un codigo (404) o una familia (4xx)"),
   ...pageQuery,
 });
 
 const smsQuery = z.object({
   status: z.enum(["pending", "processing", "retry", "success", "failed", "skipped"]).optional(),
   policy: z.union([z.literal("ninguna"), z.coerce.number().int().positive()]).optional(),
+  ...searchQuery,
   ...pageQuery,
 });
 
@@ -180,7 +210,7 @@ function handleError(req: Request, res: Response, err: unknown): void {
   const code = (err as { errno?: number })?.errno;
   const message = errorMessage(err);
   if (code === 3024 || code === 1969) {
-    res.status(503).json({ error: "La consulta tardo demasiado: proba con un rango mas chico" });
+    res.status(503).json({ error: "La consulta tardo demasiado: proba con un rango mas chico (buscar por nombre, texto o numero recorre todo el rango)" });
   } else if (/Queue limit reached/i.test(message)) {
     res.status(503).json({ error: "El dashboard esta ocupado, reintenta en unos segundos" });
   } else {
@@ -210,11 +240,12 @@ dashboardRouter.get("/dashboard/checks", async (req, res) => {
   const cursor = q.data.cursor ? decodeCursor(q.data.cursor) : undefined;
   if (cursor === null) return void res.status(400).json({ error: "cursor invalido" });
   const { from, to } = range.data;
-  const key = `checks:${from.getTime()}:${to.getTime()}:${q.data.group ?? ""}:${q.data.cursor ?? ""}:${q.data.limit}`;
+  const filters = filtersOf(q.data);
+  const key = `checks:${from.getTime()}:${to.getTime()}:${q.data.group ?? ""}:${JSON.stringify(filters)}:${q.data.cursor ?? ""}:${q.data.limit}`;
   try {
     res.json(
       await cached(key, () =>
-        listChecks({ from, to, group: q.data.group as keyof typeof OUTCOME_GROUPS | undefined, cursor, limit: q.data.limit })
+        listChecks({ from, to, group: q.data.group as keyof typeof OUTCOME_GROUPS | undefined, filters, cursor, limit: q.data.limit })
       )
     );
   } catch (err) {
@@ -230,11 +261,12 @@ dashboardRouter.get("/dashboard/sms", async (req, res) => {
   const cursor = q.data.cursor ? decodeCursor(q.data.cursor) : undefined;
   if (cursor === null) return void res.status(400).json({ error: "cursor invalido" });
   const { from, to } = range.data;
-  const key = `sms:${from.getTime()}:${to.getTime()}:${q.data.status ?? ""}:${q.data.policy ?? ""}:${q.data.cursor ?? ""}:${q.data.limit}`;
+  const filters = filtersOf(q.data);
+  const key = `sms:${from.getTime()}:${to.getTime()}:${q.data.status ?? ""}:${q.data.policy ?? ""}:${JSON.stringify(filters)}:${q.data.cursor ?? ""}:${q.data.limit}`;
   try {
     res.json(
       await cached(key, () =>
-        listSms({ from, to, status: q.data.status, policy: q.data.policy, cursor, limit: q.data.limit })
+        listSms({ from, to, status: q.data.status, policy: q.data.policy, filters, cursor, limit: q.data.limit })
       )
     );
   } catch (err) {

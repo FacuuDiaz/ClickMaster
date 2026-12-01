@@ -142,6 +142,40 @@ describe("dashboard", () => {
     assert.equal(failed.body.items.length, 0);
   });
 
+  test("busqueda en verificaciones: resultado exacto, codigo HTTP, numero y texto", async () => {
+    const [[first]] = await pool.query<RowDataPacket[]>("SELECT id FROM sms_content WHERE client_message_id = 'c-1'");
+    const contentId = Number(first.id);
+    const n = async (q: string) => (await get(`/dashboard/checks?${range(0, 60)}&limit=100&${q}`)).body.items.length;
+
+    const four = (await get(`/dashboard/checks?${range(0, 60)}&limit=100&outcome=http_4xx`)).body.items;
+    assert.equal(four.length, 30);
+    assert.ok(four.every((i: any) => i.outcome === "http_4xx"));
+    assert.equal(await n("http=2xx"), 100); // tope de la pagina: hay 150 con 200
+    assert.equal(await n("http=404"), 0);
+    assert.equal(await n(`number=${contentId}`), 100);
+    assert.equal(await n(`number=${contentId + 1}`), 0);
+    assert.equal(await n(`text=${encodeURIComponent("Oferta 1:")}&outcome=timeout`), 30);
+    // Los comodines de LIKE se buscan literales.
+    assert.equal(await n(`name=${encodeURIComponent("%")}`), 0);
+    assert.equal((await get(`/dashboard/checks?${range(0, 60)}&http=abc`)).status, 400);
+    assert.equal((await get(`/dashboard/checks?${range(0, 60)}&outcome=inventado`)).status, 400);
+  });
+
+  test("busqueda en SMS: texto, destino, nombre y resultado", async () => {
+    const items = async (q: string) => (await get(`/dashboard/sms?${range(0, 60)}&limit=100&${q}`)).body.items;
+    const byText = await items(`text=${encodeURIComponent("Oferta 7:")}`);
+    assert.equal(byText.length, 1);
+    assert.match(byText[0].text, /^Oferta 7:/);
+    const byDnis = await items("number=00000007");
+    assert.equal(byDnis.length, 1);
+    assert.equal(byDnis[0].dnis, "5567900000007");
+    assert.equal((await items("number=c-12"))[0].text.startsWith("Oferta 12:"), true);
+    assert.equal((await items("name=test%20client")).length, 60);
+    assert.equal((await items("name=4650655")).length, 60); // remitente
+    assert.equal((await items("name=otro")).length, 0);
+    assert.equal((await items("outcome=timeout")).length, 0);
+  });
+
   test("valida el rango: invertido, demasiado largo o cursor invalido", async () => {
     assert.equal((await get(`/dashboard/data?${range(60, 0)}`)).status, 400);
     assert.equal((await get(`/dashboard/data?from=${iso(at(0))}&to=${iso(at(60 * 24 * 40))}`)).status, 400);

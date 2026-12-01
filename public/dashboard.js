@@ -34,7 +34,14 @@
     timer: null,
     policy: "",
     policyNames: new Map(),
+    // Busqueda de Registros (ver "Busqueda" abajo). days: rango relativo que
+    // se recalcula en cada carga; from/to: rango fijo; los dos null = el de arriba.
+    search: emptySearch(),
   };
+
+  function emptySearch() {
+    return { days: null, from: null, to: null, name: "", text: "", number: "", outcome: "", http: "" };
+  }
 
   // ---------- Formato ----------
 
@@ -505,7 +512,7 @@
   function renderSmsTable(items) {
     const table = el("table");
     const head = el("tr");
-    for (const h of ["Ingreso", "Estado", "Resultado", "Intentos", "Clicks", "Politica", "Cliente", "Texto", "Envio"]) head.appendChild(el("th", null, h));
+    for (const h of ["Ingreso", "Estado", "Resultado", "Intentos", "Clicks", "Politica", "Cliente / destino", "Texto", "Envio"]) head.appendChild(el("th", null, h));
     table.appendChild(el("thead")).appendChild(head);
     const body = table.appendChild(el("tbody"));
     for (const s of items) {
@@ -513,13 +520,21 @@
       tr.appendChild(el("td", { class: "time" }, fmtDate(s.createdAt)));
       const status = SMS_STATUS[s.status] || s.status;
       tr.appendChild(el("td", null, s.skipReason ? `${status} (${s.skipReason.replace(/_/g, " ")})` : status));
-      const res = tr.appendChild(el("td"));
+      const res = tr.appendChild(el("td", { class: "result" }));
       if (s.lastOutcome) res.appendChild(outcomeTag(s.lastOutcome));
-      else res.textContent = "—";
+      // El error concreto del ultimo intento ("HTTP 404", "net::ERR_NAME_NOT_RESOLVED"...),
+      // no solo el grupo: es lo que hace falta para saber que paso con el link.
+      if (s.lastError) {
+        const full = String(s.lastError);
+        res.appendChild(el("div", { class: "err", title: full }, full.split("\n")[0].slice(0, 160)));
+      }
+      if (!s.lastOutcome && !s.lastError) res.textContent = "—";
       tr.appendChild(el("td", { class: "num" }, s.attempts));
       tr.appendChild(el("td", { class: "num", title: "Clicks realizados sobre este SMS: visitas a las que el sitio respondio 200 (mas de 1 si una politica nueva lo volvio a elegir con \"cuenta como otro click\")" }, s.clicks));
       tr.appendChild(el("td", null, policyLabel(s.policyId)));
-      tr.appendChild(el("td", null, s.client || "—"));
+      const who = tr.appendChild(el("td", null, s.client || "—"));
+      const extra = [s.sender, s.dnis].filter(Boolean).join(" · ");
+      if (extra) who.appendChild(el("div", { class: "err" }, extra));
       tr.appendChild(el("td", { class: "text" }, s.text || "—"));
       tr.appendChild(el("td", { class: "time" }, fmtDate(s.edrDate)));
       body.appendChild(tr);
@@ -532,6 +547,15 @@
     params.set("limit", "25");
     if (state.filter) params.set(state.tab === "checks" ? "group" : "status", state.filter);
     if (state.tab === "sms" && state.policy) params.set("policy", state.policy);
+    const own = searchRange();
+    if (own) {
+      params.delete("preset");
+      params.set("from", own.from.toISOString());
+      params.set("to", own.to.toISOString());
+    }
+    const q = state.search;
+    for (const k of ["name", "text", "number", "outcome"]) if (q[k]) params.set(k, q[k]);
+    if (q.http && state.tab === "checks") params.set("http", q.http);
     const cursor = state.cursors[state.page];
     if (cursor) params.set("cursor", cursor);
     try {
@@ -544,7 +568,7 @@
         wrap.replaceChildren(state.tab === "checks" ? renderChecksTable(page.items) : renderSmsTable(page.items));
       }
       $("page-label").textContent = `Pagina ${state.page + 1}`;
-      $("tbl-info").textContent = "Mas recientes primero · 25 por pagina";
+      $("tbl-info").textContent = `Mas recientes primero · 25 por pagina${own ? " · rango de los filtros" : ""}`;
       $("prev").disabled = state.page === 0;
       $("next").disabled = !page.nextCursor;
     } catch (err) {
@@ -556,6 +580,181 @@
     state.cursors = [null];
     state.page = 0;
   }
+
+  // ---------- Busqueda (Registros) ----------
+
+  const SEARCH_LABELS = { name: "Nombre", text: "Texto", number: "Numero", outcome: "Resultado", http: "HTTP" };
+  const DAY_LABELS = { today: "Hoy", yesterday: "Ayer", 7: "Ultimos 7 dias", 30: "Ultimos 30 dias" };
+  const HTTP_RE = /^[1-5](\d\d|xx)$/i;
+
+  function startOfDay(d) {
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  }
+
+  /** Rango propio de la busqueda (hora local del navegador, igual que "Personalizado"), o null. */
+  function searchRange() {
+    const q = state.search;
+    const now = new Date();
+    if (q.days === "today") return { from: startOfDay(now), to: now };
+    if (q.days === "yesterday") {
+      const to = startOfDay(now);
+      return { from: new Date(to.getFullYear(), to.getMonth(), to.getDate() - 1), to };
+    }
+    if (q.days) return { from: new Date(now.getTime() - Number(q.days) * 86400000), to: now };
+    if (q.from || q.to) {
+      const to = q.to || now;
+      return { from: q.from || new Date(to.getTime() - 86400000), to };
+    }
+    return null;
+  }
+
+  function fillOutcomeOptions() {
+    const sel = $("sf-outcome");
+    sel.replaceChildren(el("option", { value: "" }, "Cualquiera"));
+    for (const s of SERIES) {
+      const group = el("optgroup", { label: s.label });
+      for (const [outcome, g] of Object.entries(OUTCOME_GROUP)) if (g === s.key) group.appendChild(el("option", { value: outcome }, outcome));
+      sel.appendChild(group);
+    }
+  }
+
+  function setSearchError(msg) {
+    $("sf-error").textContent = msg || "";
+    $("sf-error").hidden = !msg;
+  }
+
+  /** Del estado al formulario (al abrir, al quitar un chip o al limpiar). */
+  function writeSearchForm() {
+    const q = state.search;
+    for (const b of $("sf-days").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.days === String(q.days)));
+    const range = q.days ? searchRange() : { from: q.from, to: q.to };
+    $("sf-from").value = range && range.from ? toLocalInput(range.from) : "";
+    $("sf-to").value = range && range.to ? toLocalInput(range.to) : "";
+    for (const k of ["name", "text", "number", "outcome", "http"]) $(`sf-${k}`).value = q[k];
+    $("sf-http-field").hidden = state.tab !== "checks";
+    setSearchError("");
+  }
+
+  /** Del formulario al estado; null (con el error a la vista) si algo no es valido. */
+  function readSearchForm() {
+    const q = emptySearch();
+    const pressed = $("sf-days").querySelector('button[aria-pressed="true"]');
+    if (pressed) {
+      q.days = pressed.dataset.days;
+    } else {
+      q.from = $("sf-from").value ? new Date($("sf-from").value) : null;
+      q.to = $("sf-to").value ? new Date($("sf-to").value) : null;
+      if (q.from && q.to && !(q.to > q.from)) {
+        setSearchError("El fin del rango tiene que ser posterior al inicio");
+        return null;
+      }
+    }
+    for (const k of ["name", "text", "number", "outcome", "http"]) q[k] = $(`sf-${k}`).value.trim();
+    if (q.number && !/^[\w.+:-]+$/.test(q.number)) {
+      setSearchError("Numero o ID: solo digitos, letras y + . : - _");
+      return null;
+    }
+    if (q.http && !HTTP_RE.test(q.http)) {
+      setSearchError("Codigo HTTP: un codigo (404) o una familia (4xx)");
+      return null;
+    }
+    setSearchError("");
+    return q;
+  }
+
+  function activeSearch() {
+    const q = state.search;
+    const out = [];
+    if (q.days) out.push({ key: "range", label: DAY_LABELS[q.days] });
+    else if (q.from || q.to) out.push({ key: "range", label: `${q.from ? fmtDate(q.from) : "…"} a ${q.to ? fmtDate(q.to) : "ahora"}` });
+    for (const k of ["name", "text", "number", "outcome", "http"]) {
+      if (!q[k] || (k === "http" && state.tab !== "checks")) continue;
+      out.push({ key: k, label: `${SEARCH_LABELS[k]}: ${q[k]}` });
+    }
+    return out;
+  }
+
+  function renderChips() {
+    const items = activeSearch();
+    const list = $("sf-chips");
+    list.replaceChildren();
+    for (const it of items) {
+      const li = el("li");
+      li.append(el("span", { title: it.label }, it.label));
+      const x = el("button", { type: "button", "aria-label": `Quitar ${it.label}` }, "×");
+      x.addEventListener("click", () => {
+        if (it.key === "range") Object.assign(state.search, { days: null, from: null, to: null });
+        else state.search[it.key] = "";
+        afterSearchChange();
+      });
+      li.append(x);
+      list.appendChild(li);
+    }
+    list.hidden = items.length === 0;
+    $("sf-count").textContent = String(items.length);
+    $("sf-count").hidden = items.length === 0;
+  }
+
+  function afterSearchChange() {
+    writeSearchForm();
+    renderChips();
+    resetPaging();
+    loadTable();
+  }
+
+  function toggleSearch(open) {
+    $("sf-form").hidden = !open;
+    $("sf-toggle").setAttribute("aria-expanded", String(open));
+    if (open) {
+      writeSearchForm();
+      $("sf-name").focus();
+    }
+  }
+
+  $("sf-toggle").addEventListener("click", () => toggleSearch($("sf-form").hidden));
+
+  $("sf-days").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-days]");
+    if (!btn) return;
+    const on = btn.getAttribute("aria-pressed") !== "true";
+    for (const b of $("sf-days").querySelectorAll("button")) b.setAttribute("aria-pressed", String(on && b === btn));
+    // Muestra en los campos el rango que va a usar (se recalcula al cargar).
+    const prev = state.search.days;
+    state.search.days = on ? btn.dataset.days : null;
+    const r = on ? searchRange() : null;
+    state.search.days = prev;
+    $("sf-from").value = r ? toLocalInput(r.from) : "";
+    $("sf-to").value = r ? toLocalInput(r.to) : "";
+  });
+
+  // Tocar las fechas a mano pasa a rango fijo.
+  for (const id of ["sf-from", "sf-to"]) {
+    $(id).addEventListener("input", () => {
+      for (const b of $("sf-days").querySelectorAll("button")) b.setAttribute("aria-pressed", "false");
+    });
+  }
+
+  $("sf-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const q = readSearchForm();
+    if (!q) return;
+    state.search = q;
+    renderChips();
+    resetPaging();
+    loadTable();
+  });
+
+  $("sf-form").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      toggleSearch(false);
+      $("sf-toggle").focus();
+    }
+  });
+
+  $("sf-clear").addEventListener("click", () => {
+    state.search = emptySearch();
+    afterSearchChange();
+  });
 
   // ---------- Controles ----------
 
@@ -625,6 +824,8 @@
       state.filter = "";
       for (const t of document.querySelectorAll(".tabs button")) t.setAttribute("aria-selected", String(t === tab));
       setFilterOptions();
+      $("sf-http-field").hidden = state.tab !== "checks";
+      renderChips();
       resetPaging();
       loadTable();
     });
@@ -684,6 +885,7 @@
   }
 
   setFilterOptions();
+  fillOutcomeOptions();
   // Solo se consulta mientras la seccion de reportes esta a la vista.
   CM.onEnter("reportes", () => {
     loadPolicies();

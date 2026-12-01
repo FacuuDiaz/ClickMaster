@@ -129,6 +129,7 @@ administración sigue siendo `ADMIN_TOKEN` y publicar la app solo en 127.0.0.1.
 | **Configuración** | Editar en caliente fuente Alaris (URL, producto, país, args extra, timeouts, tope de filas), cada cuánto se consulta a Alaris (tamaño de ventana), ingesta automática, worker, porcentaje por defecto, clicks y capturas. Muestra de dónde sale cada valor (web / `.env` / default) y permite volver al de `.env`. Credenciales, base, puerto y zona horaria siguen solo en `.env` (sección **Entorno**) |
 | **Políticas** | Reglas de qué SMS visitar, cuántos, cuándo y cómo (ver abajo), con vista previa sobre las últimas horas |
 | **Capturas** | Respuestas de Alaris guardadas temporalmente: resumen, registros, simular políticas, reprocesar, conservar o descartar |
+| **Reportes → Registros** | Verificaciones y SMS procesados, paginados. **Filtros** (plegable; lo aplicado queda como chips que se quitan con ×): rango propio (hoy, ayer, 7/30 días o fechas), cliente o remitente, texto del SMS, número (destino —termina en—, id o message id), resultado exacto (`http_4xx`, `timeout`…) y código HTTP (`404` o `4xx`, solo verificaciones). Nombre, texto y número recorren el rango por fecha sin índices nuevos en `sms_content`: con rangos largos pueden cortar por `REPORTS_QUERY_TIMEOUT_MS` |
 | **Operación** | Pausar/reanudar ingesta y worker (queda guardado), pedir una ventana a mano, recuperar reservas y lanzar/seguir/cancelar clicks manuales |
 | **Historial** | Quién cambió qué y cuándo (configuración, políticas, acciones, capturas) |
 
