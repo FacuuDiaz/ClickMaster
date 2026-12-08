@@ -12,6 +12,7 @@
     ["mccmnc", "MCC/MNC"],
     ["vendors", "Vendors"],
     ["domains", "Dominios del link"],
+    ["excludeDomains", "Excluir dominios"],
   ];
   const BASES = {
     ventana: "De cada ventana",
@@ -41,8 +42,10 @@
   function summary(p) {
     const r = p.rules;
     const lines = [];
-    const m = MATCH_FIELDS.filter(([k]) => r.match[k].length).map(([k, label]) => `${label}: ${r.match[k].join(", ")}`);
+    const m = MATCH_FIELDS.filter(([k]) => k !== "excludeDomains" && r.match[k].length).map(([k, label]) => `${label}: ${r.match[k].join(", ")}`);
     lines.push(m.length ? `Coincide con ${m.join(" · ")}` : "Coincide con todos los SMS con link");
+    const excluded = r.match.excludeDomains || [];
+    if (excluded.length) lines.push(`Nunca visita links de: ${excluded.join(", ")}`);
     const sel = r.selection;
     const how = `estrategia ${strategyLabel(sel.strategy).toLowerCase()}`;
     if (sel.action === "no_visitar") lines.push("No se visitan");
@@ -397,10 +400,15 @@
 
     // Coincidencia
     const matchBox = el("div", { class: "fields" });
+    const HINTS = {
+      domains: "*.dominio incluye subdominios",
+      excludeDomains: "Los SMS con link a estos dominios no se visitan ni cuentan para la cuota (ej: sitios que rechazan las visitas con 403)",
+    };
     for (const [k, label] of MATCH_FIELDS) {
-      const ta = el("textarea", { id: `pol-m-${k}`, rows: "2", placeholder: k === "domains" ? "ejemplo.com\n*.ejemplo.com" : "uno por linea" });
-      ta.value = r.match[k].join("\n");
-      matchBox.append(field(label, ta, k === "domains" ? "*.dominio incluye subdominios" : null));
+      const isDomain = k === "domains" || k === "excludeDomains";
+      const ta = el("textarea", { id: `pol-m-${k}`, rows: "2", placeholder: isDomain ? "ejemplo.com\n*.ejemplo.com" : "uno por linea" });
+      ta.value = (r.match[k] || []).join("\n");
+      matchBox.append(field(label, ta, HINTS[k] || null));
     }
     form.append(fieldset("Que SMS toma (vacio = todos)", matchBox));
 

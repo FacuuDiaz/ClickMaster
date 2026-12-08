@@ -8,12 +8,16 @@ import { Scheduler } from "./service/scheduler";
 import { processingWorker } from "./worker/processingWorker";
 import { settingsStore } from "./settings/store";
 import { ensureSingleActive, policiesCache, seedDefaultPolicies } from "./policies/repo";
+import { recordStart, recordStop } from "./db/appStartsRepo";
+import { startMemoryLog } from "./service/memoryMonitor";
 
 let shuttingDown = false;
 
 async function main() {
   await assertDbConnection();
   await ensureSchema();
+  await recordStart();
+  startMemoryLog();
   // Lo editado desde la web pisa a .env antes de que arranque nada.
   await settingsStore.reload();
   settingsStore.startPolling();
@@ -60,6 +64,7 @@ async function main() {
     try {
       await scheduler.stop();
       await processingWorker.stop();
+      await recordStop();
       await pool.end();
       await reportsPool.end();
     } catch (err) {

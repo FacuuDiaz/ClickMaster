@@ -24,6 +24,10 @@ export const matchSchema = z
     vendors: textList,
     // Dominio del link: "ejemplo.com" exacto, "*.ejemplo.com" incluye subdominios.
     domains: textList,
+    // Mismo formato. Los SMS de la politica con link a estos dominios no se
+    // visitan (skipped "politica"): sitios que rechazan las visitas (403) y
+    // solo gastarian cupo y capacidad del worker.
+    excludeDomains: textList,
   })
   .default({});
 

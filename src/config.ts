@@ -228,6 +228,9 @@ export const config = {
     retryBaseDelayMs: int("JOB_RETRY_BASE_DELAY_MS", 60000, 0),
     // Chromium sin trabajo se cierra para liberar RAM.
     browserIdleCloseMs: int("WORKER_BROWSER_IDLE_CLOSE_MS", 60000, 1000),
+    // Chromium se reemplaza por uno nuevo cada tantas visitas (0 = nunca):
+    // abierto dias enteros, la memoria de Node crecia hasta caerse.
+    browserRecycleVisits: int("WORKER_BROWSER_RECYCLE_VISITS", 2000, 0),
     recoveryIntervalMs: int("WORKER_RECOVERY_INTERVAL_MS", 60000, 1000),
   },
 

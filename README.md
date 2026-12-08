@@ -115,8 +115,9 @@ Arriba del sidebar se elige la **vista**:
 - **Básica** (la de arranque): solo **Panel** y **Reportes**. El Panel muestra
   en una pantalla si está corriendo, un botón **Iniciar/Detener** (pausa o
   reanuda ingesta y worker juntos, igual que en Operación), la petición a
-  Alaris (producto, país, cada cuánto se consulta y porcentaje a visitar) y
-  "pedir un rango ahora" (`/sync`).
+  Alaris (producto, país, cada cuánto se consulta y porcentaje a visitar),
+  "pedir un rango ahora" (`/sync`), la memoria de la app y las caídas de los
+  últimos 7 días.
 - **Avanzada**: todas las secciones de abajo (y también el Panel).
 
 La vista se recuerda por navegador (`localStorage`). **No es un control de
@@ -172,6 +173,10 @@ Cada política define:
 
 - **Qué SMS toma:** listas de clientes, senders, países, redes, MCC/MNC,
   vendors y dominios del link (`*.dominio.com` incluye subdominios). Vacío = todos.
+- **Excluir dominios:** los SMS de la política con link a estos dominios no
+  se visitan (`skipped` + `politica`) ni cuentan para la cuota (proporción y
+  contadores por minuto). Para sitios que rechazan todas las visitas (403):
+  sin esto gastan cupo y capacidad del worker. En modo descarte ni se guardan.
 - **Cuántos visita** (`no visitar`, o un X % sobre una base):
   - **De cada ventana:** X % de los SMS de la ventana, elegido al terminar de ingestarla.
   - **Día vencido:** X % de todos los SMS del día anterior, elegidos entre los
@@ -503,6 +508,13 @@ skipped: sin link (sin_link) o fuera de la muestra de CLICK_PERCENTAGE (fuera_de
   actualiza el trabajo, solo si la reserva sigue siendo de ese worker.
 - `next_attempt_at` solo tiene valor en `pending`/`retry`: así el índice
   devuelve directamente los próximos listos.
+- **Chromium:** uno solo compartido, con un BrowserContext nuevo por visita.
+  Se cierra tras `WORKER_BROWSER_IDLE_CLOSE_MS` sin trabajo y se **recicla**
+  cada `WORKER_BROWSER_RECYCLE_VISITS` visitas (default 2000): las visitas
+  nuevas van a un Chromium nuevo y el viejo se cierra cuando terminan las
+  que tenía abiertas (`src/checker/sharedBrowser.ts`). Con el mismo Chromium
+  abierto días enteros, el heap de Node creció hasta el límite y el proceso
+  se cayó (~97 h prendido).
 
 ### Qué significa cada resultado (`outcome`)
 
@@ -569,6 +581,14 @@ cola, errores de base). Cada visita individual va en nivel `debug`
 (`LOG_LEVEL=debug`). Si una misma ventana falla 3 veces o más, el log de
 error lleva `"alert": true`.
 
+**Memoria y caídas.** Cada 10 minutos se loguea `memoria` (heap usado y
+límite, RSS, límite del container, horas prendido); arriba del 75 % del heap
+va como `warn`. Cada arranque queda en `app_starts` con un latido por minuto:
+si el proceso muere sin apagarse (falta de memoria, `kill -9`) deja de latir
+y se cuenta como **caída**; un apagado ordenado (SIGTERM, deploy) no. El
+Panel muestra **Memoria** (amarillo ≥ 75 %, rojo ≥ 90 %) y **Caídas (7
+días)**; `/admin/status` los devuelve en `memory` y `restarts`.
+
 ## Configuración
 
 Todas las variables, con su default y explicación, están en `.env.example`.
@@ -589,6 +609,7 @@ reiniciar. Las principales:
 | `LINK_CHECK_TIMEOUT_MS` | 15000 | Timeout de cada visita |
 | `WORKER_CLAIM_BATCH_SIZE` / `WORKER_LEASE_MS` | 2×concurrencia / 5 min | Lote reclamado y duración de la reserva |
 | `JOB_MAX_ATTEMPTS` / `JOB_RETRY_BASE_DELAY_MS` | 3 / 60000 | Reintentos |
+| `WORKER_BROWSER_RECYCLE_VISITS` | 2000 | Reinicia Chromium cada tantas visitas sin cortar las abiertas (0 = nunca) |
 | `CLICK_PERCENTAGE` | 100 | % de SMS con link que se encolan cuando no coinciden con ninguna política (muestra al azar por lote) |
 | `EDR_CAPTURE_MODE` / `EDR_CAPTURE_RETENTION_HOURS` / `EDR_CAPTURE_MAX_TOTAL_MB` | errores / 24 / 500 | Capturas de respuestas de Alaris |
 | `RESULTS_RETENTION_DAYS` | 0 | Purga de `sms_link_checks` y `sync_runs`; `sms_processing` nunca se purga |
@@ -607,6 +628,7 @@ reiniciar. Las principales:
 | `config_audit` | esta app | Historial de cambios y acciones hechas desde la web |
 | `policies` | esta app | Políticas; las reglas van en un JSON validado con zod |
 | `edr_captures` | esta app | Respuestas de Alaris guardadas temporalmente (gzip) |
+| `app_starts` | esta app | Un registro por arranque del proceso, con latido: detecta caídas |
 
 Todo lo auxiliar se crea o migra al arrancar (`src/db/schema.ts`), de
 forma aditiva e idempotente. No hay FK a `sms_content` a propósito: no

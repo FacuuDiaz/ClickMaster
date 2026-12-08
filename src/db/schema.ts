@@ -334,6 +334,21 @@ const CREATE_INGEST_BUFFER = `
   );
 `;
 
+// Un registro por arranque del proceso (db/appStartsRepo.ts): si muere sin
+// apagarse (falta de memoria) deja de latir y queda "caido". Lo muestra el Panel.
+const CREATE_APP_STARTS = `
+  CREATE TABLE IF NOT EXISTS app_starts (
+    id           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    started_at   DATETIME(3)     NOT NULL,
+    last_seen_at DATETIME(3)     NOT NULL,
+    stopped_at   DATETIME(3)     NULL,
+    status       VARCHAR(16)     NOT NULL,
+    host         VARCHAR(64)     NULL,
+    KEY idx_started (started_at),
+    KEY idx_status (status, last_seen_at)
+  );
+`;
+
 const CREATE_EDR_CAPTURES = `
   CREATE TABLE IF NOT EXISTS edr_captures (
     id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -393,6 +408,7 @@ export async function ensureSchema(): Promise<void> {
   await pool.query(CREATE_ALARIS_USAGE_DAYS);
   await pool.query(CREATE_INGEST_MINUTE_COUNTS);
   await pool.query(CREATE_INGEST_BUFFER);
+  await pool.query(CREATE_APP_STARTS);
 
   for (const column of SMS_LINK_CHECKS_COLUMNS) {
     if (!(await columnExists("sms_link_checks", column.name))) {

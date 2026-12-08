@@ -165,6 +165,34 @@ describe("base semana de referencia", () => {
     }
   });
 
+  test("dominios excluidos: se descartan y no cuentan para la proporcion de la cuota", async () => {
+    const id = (
+      await createPolicy(
+        policyInputSchema.parse({
+          enabled: true,
+          name: "semana",
+          rules: {
+            match: { excludeDomains: ["bloqueado.com"] },
+            selection: { percentage: 10, base: "semana_referencia", weekStart: WEEK, strategy: "intercalado" },
+          },
+        }),
+        actor
+      )
+    ).id;
+    // 10 con link visitable + 10 con link a un dominio excluido: proporcion visitable 50 %.
+    // Objetivo 10 % x 100 x 50 % = 5, todos de los visitables.
+    const blocked = Array.from({ length: 10 }, (_, i) =>
+      rawRecord(++seq, new Date(T0.getTime() + 20_000 + i * 1000), { text: `Oferta https://bloqueado.com/x${seq}` })
+    );
+    const run = await ingest([...sms(10, T0), ...blocked], T0, T0);
+    assert.equal(run.status, "success");
+    assert.equal(run.jobsCreated, 5);
+    assert.equal(await count("SELECT COUNT(*) FROM sms_processing WHERE policy_id = ? AND status = 'pending'", [id]), 5);
+    assert.equal(await count("SELECT COUNT(*) FROM sms_content WHERE text LIKE '%bloqueado.com%'"), 0);
+    const [c] = await rows("SELECT SUM(total) AS total, SUM(with_link) AS link, SUM(matched) AS matched FROM ingest_minute_counts");
+    assert.deepEqual([Number(c.total), Number(c.link), Number(c.matched)], [20, 20, 10]);
+  });
+
   test("con otra politica activa se guarda todo, como siempre, y tambien se cuenta", async () => {
     await createPolicy(policyInputSchema.parse({ enabled: true, name: "ventana", rules: { selection: { percentage: 50 } } }), actor);
     await ingest([...sms(10, T0), ...sms(4, T0, false)], T0, T0);

@@ -28,7 +28,7 @@ export async function setupTestDb(): Promise<void> {
 export async function resetTables(): Promise<void> {
   assertTestDatabase();
   clearReferenceCache();
-  for (const table of ["sms_link_checks", "sms_processing", "sync_runs", "sms_content", "app_settings", "config_audit", "policies", "edr_captures", "policy_changes", "alaris_usage_days", "ingest_minute_counts", "ingest_buffer"]) {
+  for (const table of ["sms_link_checks", "sms_processing", "sync_runs", "sms_content", "app_settings", "config_audit", "policies", "edr_captures", "policy_changes", "alaris_usage_days", "ingest_minute_counts", "ingest_buffer", "app_starts"]) {
     await pool.query(`TRUNCATE TABLE ${table}`);
   }
 }

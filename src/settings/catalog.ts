@@ -154,6 +154,8 @@ export const SETTINGS: SettingDef[] = [
     description: "Se duplica en cada intento." }),
   int({ path: "worker.browserIdleCloseMs", group: "worker", label: "Cerrar Chromium inactivo", env: "WORKER_BROWSER_IDLE_CLOSE_MS", unit: "ms", min: 1000,
     description: "Sin trabajo durante este tiempo, se cierra Chromium para liberar RAM." }),
+  int({ path: "worker.browserRecycleVisits", group: "worker", label: "Reiniciar Chromium cada", env: "WORKER_BROWSER_RECYCLE_VISITS", unit: "visitas", min: 0,
+    description: "Chromium se reemplaza por uno nuevo cada tantas visitas, sin cortar las que estan abiertas. Evita que la memoria crezca con los dias. 0 = nunca." }),
   int({ path: "worker.recoveryIntervalMs", group: "worker", label: "Recuperar reservas vencidas cada", env: "WORKER_RECOVERY_INTERVAL_MS", unit: "ms", min: 1000,
     description: "Frecuencia con la que se devuelven a la cola los trabajos de workers caidos." }),
 

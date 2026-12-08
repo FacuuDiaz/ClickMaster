@@ -1,4 +1,4 @@
-import { matchPolicy, type SmsFacts } from "./match";
+import { matchPolicy, policyRejects, type SmsFacts } from "./match";
 import type { Policy } from "./schema";
 
 export type SkipReason = "sin_link" | "fuera_de_muestra" | "politica" | "tope_politica" | "en_seleccion";
@@ -21,7 +21,8 @@ export interface Decision {
  * Sin efectos en la base.
  *
  * - Sin link -> skipped (sin_link).
- * - Gana la primera politica activa que coincide; "no_visitar" -> skipped (politica).
+ * - Gana la primera politica activa que coincide; "no_visitar" o dominio
+ *   excluido -> skipped (politica).
  * - El resto queda en_seleccion hasta que llega todo el periodo.
  */
 export function assign<K>(items: { key: K; facts: SmsFacts }[], policies: Policy[]): Map<K, Decision> {
@@ -36,7 +37,7 @@ export function assign<K>(items: { key: K; facts: SmsFacts }[], policies: Policy
     out.set(item.key, {
       policyId,
       status: "skipped",
-      skipReason: policy?.rules.selection.action === "no_visitar" ? "politica" : HELD,
+      skipReason: policy && policyRejects(policy, item.facts) ? "politica" : HELD,
     });
   }
   return out;

@@ -1,6 +1,5 @@
 import os from "os";
 import { randomUUID } from "crypto";
-import type { Browser } from "playwright";
 import { config } from "../config";
 import { log, errorMessage } from "../logger";
 import {
@@ -16,6 +15,7 @@ import {
 } from "../db/processingRepo";
 import { extractLink } from "../parser/extractLink";
 import { launchBrowser, visitUrl, type VisitOptions, type VisitResult } from "../checker/linkChecker";
+import { SharedBrowser } from "../checker/sharedBrowser";
 import { retryPolicy } from "../checker/classifyVisit";
 import { policiesCache } from "../policies/repo";
 import { nextAllowedAt } from "../policies/schedule";
@@ -135,8 +135,8 @@ export class ProcessingWorker {
   private recoveryTimer: NodeJS.Timeout | null = null;
   private stopping: Promise<void> | null = null;
 
-  private browser: Browser | null = null;
-  private browserLaunch: Promise<Browser> | null = null;
+  // Se recicla cada config.worker.browserRecycleVisits visitas (ver sharedBrowser.ts).
+  private readonly browser = new SharedBrowser(launchBrowser, () => config.worker.browserRecycleVisits);
   private lastActivity = Date.now();
 
   private stats = emptyStats();
@@ -181,7 +181,8 @@ export class ProcessingWorker {
       outsideHours: this.gate() === "fuera_de_horario",
       active: this.active,
       buffered: this.buffer.length,
-      browserOpen: this.browser !== null,
+      browserOpen: this.browser.isOpen,
+      browserRecycled: this.browser.recycled,
       concurrency: this.settings.concurrency,
       // Desde que arranco el proceso (lo acumulado + el periodo en curso).
       totals: Object.fromEntries(
@@ -478,30 +479,11 @@ export class ProcessingWorker {
     }
   }
 
-  private async getBrowser(): Promise<Browser> {
-    if (this.browser?.isConnected()) return this.browser;
-    if (!this.browserLaunch) {
-      this.browserLaunch = launchBrowser()
-        .then((browser) => {
-          this.browser = browser;
-          browser.on("disconnected", () => {
-            if (this.browser === browser) this.browser = null;
-          });
-          log.info("worker: chromium iniciado");
-          return browser;
-        })
-        .finally(() => {
-          this.browserLaunch = null;
-        });
-    }
-    return this.browserLaunch;
-  }
-
   private async visitWithSharedBrowser(url: string, options: VisitOptions): Promise<VisitResult> {
-    let browser: Browser;
     try {
-      browser = await this.getBrowser();
+      return await this.browser.use((browser) => visitUrl(browser, url, options));
     } catch (err) {
+      // visitUrl nunca tira: lo que llega aca es que Chromium no arranco.
       return {
         httpStatus: null,
         ok: false,
@@ -512,20 +494,17 @@ export class ProcessingWorker {
         errorMessage: `No se pudo iniciar Chromium: ${errorMessage(err)}`,
       };
     }
-    return visitUrl(browser, url, options);
   }
 
   private async closeBrowserIfIdle(): Promise<void> {
-    if (this.browser && this.active === 0 && Date.now() - this.lastActivity > this.settings.browserIdleCloseMs) {
+    if (this.browser.isOpen && this.active === 0 && Date.now() - this.lastActivity > this.settings.browserIdleCloseMs) {
       await this.closeBrowser();
       log.info("worker: chromium cerrado por inactividad");
     }
   }
 
   private async closeBrowser(): Promise<void> {
-    const browser = this.browser;
-    this.browser = null;
-    await browser?.close().catch(() => undefined);
+    await this.browser.close();
   }
 
   private async logSummary(): Promise<void> {

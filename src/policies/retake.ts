@@ -2,7 +2,7 @@ import type { RowDataPacket } from "mysql2";
 import { pool } from "../db/pool";
 import { config } from "../config";
 import { errorMessage, log } from "../logger";
-import { factsOf, matchPolicy } from "./match";
+import { factsOf, matchPolicy, policyRejects } from "./match";
 import { policiesCache, type RepeatMode } from "./repo";
 import { HELD } from "./select";
 import { quotaFor, reselect, selectionChunks, type Group, type SelectResult } from "./windowSelect";
@@ -63,7 +63,7 @@ async function reassign(periodStart: Date): Promise<number> {
       if (!facts.link) continue;
       const policy = matchPolicy(active, facts);
       const policyId = policy?.id ?? null;
-      const reason = r.status !== "skipped" ? "" : policy?.rules.selection.action === "no_visitar" ? "politica" : HELD;
+      const reason = r.status !== "skipped" ? "" : policy && policyRejects(policy, facts) ? "politica" : HELD;
       const key = `${policyId ?? ""}|${reason}`;
       if (!groups.has(key)) groups.set(key, []);
       (groups.get(key) as number[]).push(Number(r.id));

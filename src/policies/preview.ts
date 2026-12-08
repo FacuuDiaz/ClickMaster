@@ -1,6 +1,6 @@
 import type { RowDataPacket } from "mysql2";
 import { reportsPool } from "../db/reportsPool";
-import { factsOf, matchPolicy, type SmsFacts } from "./match";
+import { factsOf, matchPolicy, policyRejects, type SmsFacts } from "./match";
 import { weeklyBaseline } from "./historical";
 import { config } from "../config";
 import { referenceVolume, SOURCE_LABEL } from "./previousDay";
@@ -44,6 +44,8 @@ export async function estimate(
   db: { query: typeof reportsPool.query } = reportsPool
 ): Promise<Omit<Estimate, "hours" | "truncated">> {
   const matched = new Map<number | null, number>();
+  // De los que toma cada politica, los de dominios excluidos (no se visitan).
+  const excluded = new Map<number, number>();
   let withoutLink = 0;
   for (const f of facts) {
     if (!f.link) {
@@ -53,11 +55,17 @@ export async function estimate(
     const policy = matchPolicy(policies, f);
     const id = policy?.id ?? null;
     matched.set(id, (matched.get(id) ?? 0) + 1);
+    if (policy && policy.rules.selection.action === "visitar" && policyRejects(policy, f)) {
+      excluded.set(policy.id, (excluded.get(policy.id) ?? 0) + 1);
+    }
   }
 
   const rows: PolicyEstimate[] = [];
   for (const policy of [...policies.filter((p) => p.enabled), null]) {
-    const n = matched.get(policy?.id ?? null) ?? 0;
+    const total = matched.get(policy?.id ?? null) ?? 0;
+    const out = policy ? excluded.get(policy.id) ?? 0 : 0;
+    // La cuota se calcula sobre los que se pueden visitar.
+    const n = total - out;
     let visits = Math.round((n * defaultPercentage) / 100);
     let note: string | null = policy ? null : "SMS que no coinciden con ninguna politica (porcentaje por defecto, al azar)";
     if (policy) {
@@ -95,12 +103,13 @@ export async function estimate(
       if (perHour !== null || perDay !== null) {
         note = `${note ? `${note}; ` : ""}topes no incluidos en la estimacion`;
       }
+      if (out > 0) note = `${note ? `${note}; ` : ""}${out} de dominios excluidos (no se visitan)`;
     }
     rows.push({
       policyId: policy?.id ?? null,
       name: policy?.name ?? "Por defecto",
-      matched: n,
-      percentage: n > 0 ? Math.round((1000 * visits) / n) / 10 : 0,
+      matched: total,
+      percentage: total > 0 ? Math.round((1000 * visits) / total) / 10 : 0,
       estimatedVisits: visits,
       note,
     });

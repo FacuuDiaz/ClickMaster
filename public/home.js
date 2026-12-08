@@ -86,17 +86,40 @@
       ["Ultima consulta", run ? `${fmtAgo(run.finishedAt || run.startedAt || run.windowEnd)} · ${RUN_STATUS[run.status] || run.status}` : "todavia ninguna"],
       ["SMS en la ultima", run ? fmtNum(run.recordsReceived) : "—"],
       ["Esperando visita", q ? fmtNum(q.pending + q.retry + q.processing) : "—"],
+      memoryFact(s.memory),
+      crashesFact(s.restarts),
     ];
     if (tick && tick.error) facts.push(["Ultimo error", tick.error]);
     const dl = $("home-facts");
     dl.replaceChildren(
-      ...facts.map(([k, v]) => {
+      ...facts.map(([k, v, cls, tip]) => {
         const box = el("div");
-        box.append(el("dt", null, k), el("dd", null, v));
+        const dd = el("dd", cls ? { class: cls } : null, v);
+        if (tip) dd.title = tip;
+        box.append(el("dt", null, k), dd);
         return box;
       })
     );
     $("home-updated").textContent = `Actualizado ${fmtDate(s.generatedAt)}`;
+  }
+
+  // Heap de Node: si llega al 100 % la app se cae y Docker la reinicia.
+  const MEMORY_CLASS = { ok: "", alto: "warn", critico: "bad" };
+  function memoryFact(m) {
+    if (!m) return ["Memoria", "—"];
+    const text = `${fmtNum(m.heapUsedMb)} MB de ${fmtNum(m.heapLimitMb)} MB (${Math.round(m.heapPct)} %)`;
+    const tip = `Memoria de la app (heap de Node). Si llega al limite la app se cae y se reinicia sola.` +
+      ` Proceso completo: ${fmtNum(m.rssMb)} MB` + (m.containerLimitMb ? ` de ${fmtNum(m.containerLimitMb)} MB del container.` : ".");
+    return ["Memoria", text, MEMORY_CLASS[m.level] || "", tip];
+  }
+
+  function crashesFact(r) {
+    if (!r) return ["Caidas (7 dias)", "—"];
+    const label = `Caidas (${r.days} dias)`;
+    const since = r.startedAt ? ` Prendida desde ${fmtDate(r.startedAt)}.` : "";
+    const tip = `Veces que la app se cayo sin apagarse (por ejemplo, sin memoria). Arranques en el periodo: ${r.starts}.${since}`;
+    if (!r.crashes) return [label, "ninguna", "", tip];
+    return [label, `${r.crashes} · ultima ${fmtAgo(r.lastCrashAt)}`, "bad", tip];
   }
 
   function windowText(min) {

@@ -431,6 +431,8 @@
   #home-week-facts { margin-top: 12px; }
   .home-facts dt { color: var(--text-muted); font-size: 12px; }
   .home-facts dd { margin: 2px 0 0; font-weight: 600; overflow-wrap: anywhere; }
+  .home-facts dd.warn { color: var(--warning); }
+  .home-facts dd.bad { color: var(--critical); }
   .home-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
   .home-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px 14px; margin-top: 10px; }
   .home-form-actions { grid-column: 1 / -1; }

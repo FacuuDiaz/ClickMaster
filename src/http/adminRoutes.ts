@@ -5,6 +5,8 @@ import { config } from "../config";
 import { errorMessage, log } from "../logger";
 import { listAudit, type Actor } from "../db/auditRepo";
 import { lastRun, queueSnapshot } from "../db/dashboardRepo";
+import { restartsSummary } from "../db/appStartsRepo";
+import { memoryStatus } from "../service/memoryMonitor";
 import { formatOffset } from "../edr/apiTime";
 import { settingsStore, SettingsValidationError } from "../settings/store";
 import { processingWorker } from "../worker/processingWorker";
@@ -179,9 +181,11 @@ export function createAdminRouter(deps: AdminDeps = {}): Router {
     const current = getCurrentClickJob();
     let queue = null;
     let run = null;
+    let restarts = null;
     try {
       queue = await queueSnapshot();
       run = await lastRun();
+      restarts = await restartsSummary();
     } catch (err) {
       log.warn("admin: no se pudo leer la cola", { error: errorMessage(err) });
     }
@@ -196,6 +200,9 @@ export function createAdminRouter(deps: AdminDeps = {}): Router {
       })(),
       queue,
       lastRun: run,
+      // Heap de Node (si llega al limite el proceso se cae) y caidas de los ultimos dias.
+      memory: memoryStatus(),
+      restarts,
       generatedAt: new Date(),
     });
   });

@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { rulesSchema, type Policy } from "../../src/policies/schema";
-import { domainOf, factsOf, matchPolicy } from "../../src/policies/match";
+import { domainOf, factsOf, matchPolicy, policyRejects } from "../../src/policies/match";
 import { isAllowedAt, nextAllowedAt, periodStarts, spreadTimes } from "../../src/policies/schedule";
 import { assign, HELD } from "../../src/policies/select";
 import { STRATEGIES } from "../../src/policies/schema";
@@ -122,6 +122,28 @@ describe("politicas: asignacion en la ingesta", () => {
     assert.deepEqual(d.get("SI-2"), { policyId: 2, status: "skipped", skipReason: HELD });
     assert.deepEqual(d.get("OTRO-0"), { policyId: null, status: "skipped", skipReason: HELD });
     assert.equal(d.get("x")?.skipReason, "sin_link");
+  });
+
+  test("dominios excluidos: la politica los toma pero no los visita (politica); el resto sigue en_seleccion", () => {
+    const p = policy(1, { match: { excludeDomains: ["bloqueado.com", "*.otro.com"] } });
+    const link = (url: string) => facts({ text: `Hola ${url}` });
+    assert.equal(policyRejects(p, link("https://bloqueado.com/a")), true);
+    assert.equal(policyRejects(p, link("https://www.BLOQUEADO.com/a")), true);
+    assert.equal(policyRejects(p, link("https://x.otro.com/a")), true);
+    assert.equal(policyRejects(p, link("https://nobloqueado.com/a")), false);
+    assert.equal(policyRejects(policy(2, {}), link("https://bloqueado.com/a")), false);
+
+    const d = assign(
+      [
+        { key: "b", facts: link("https://bloqueado.com/a") },
+        { key: "ok", facts: link("https://bien.com/a") },
+      ],
+      [p]
+    );
+    assert.deepEqual(d.get("b"), { policyId: 1, status: "skipped", skipReason: "politica" });
+    assert.deepEqual(d.get("ok"), { policyId: 1, status: "skipped", skipReason: HELD });
+    // Politicas guardadas antes del campo: lista vacia.
+    assert.deepEqual(rulesSchema.parse({}).match.excludeDomains, []);
   });
 });
 

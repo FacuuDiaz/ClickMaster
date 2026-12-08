@@ -87,6 +87,16 @@ export function policyMatches(policy: Policy, facts: SmsFacts): boolean {
   );
 }
 
+/**
+ * La politica toma el SMS pero no lo visita: accion "no visitar" o link a un
+ * dominio excluido. Queda skipped "politica" y no cuenta para la cuota.
+ */
+export function policyRejects(policy: Policy, facts: SmsFacts): boolean {
+  if (policy.rules.selection.action === "no_visitar") return true;
+  const excluded = policy.rules.match.excludeDomains;
+  return excluded.length > 0 && domainMatches(excluded, facts.domain);
+}
+
 /** Primera politica activa que coincide (ya vienen ordenadas por prioridad). */
 export function matchPolicy(policies: Policy[], facts: SmsFacts): Policy | null {
   for (const policy of policies) {

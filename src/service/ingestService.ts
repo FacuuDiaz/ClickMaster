@@ -24,7 +24,7 @@ import { runPendingChanges } from "../policies/retake";
 import type { Policy } from "../policies/schema";
 import { insertCaptureSafe } from "../captures/repo";
 import { MinuteCounter, saveMinuteCounts } from "../db/minuteCountsRepo";
-import { factsOf, matchPolicy } from "../policies/match";
+import { factsOf, matchPolicy, policyRejects } from "../policies/match";
 import { bufferBatch, clearBuffer, selectBuffered } from "../policies/discardSelect";
 import { requestArgs } from "../fetcher/apiClient";
 
@@ -361,7 +361,8 @@ async function processRecords(records: unknown[], rc: RangeContext): Promise<voi
     for (const r of valid) {
       const facts = factsOf(r);
       const policy = facts.link ? matchPolicy(rc.policies, facts) : null;
-      rc.minutes.add(new Date(r.edr_date), Boolean(facts.link), Boolean(policy && policy.rules.selection.action === "visitar"));
+      // Los que la politica no visita (dominio excluido) no cuentan en la proporcion de la cuota.
+      rc.minutes.add(new Date(r.edr_date), Boolean(facts.link), Boolean(policy && !policyRejects(policy, facts)));
     }
     if (rc.discard) {
       const result = await bufferBatch(valid, rc.policies, rc.runId, rc.now());
