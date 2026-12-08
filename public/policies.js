@@ -34,6 +34,7 @@
 
   let policies = [];
   let defaultPercentage = null;
+  let workerConcurrency = 4; // de /admin/policies: para el aviso de capacidad
   let editing = null; // politica que se edita (null = nueva)
   let editorOpen = false;
 
@@ -83,8 +84,8 @@
     list.replaceChildren();
     policies.forEach((p) => {
       const card = el("div", { class: `card pol${p.enabled ? "" : " off"}` });
-      // Interruptor: prender una apaga la que estaba (una sola activa).
-      const sw = el("label", { class: "switch", title: p.enabled ? "Activa: apagarla deja la regla por defecto" : "Activarla (apaga la que este activa)" });
+      // Interruptor: prende o apaga solo esta (puede haber varias activas, una por cliente).
+      const sw = el("label", { class: "switch", title: p.enabled ? "Activa: apagarla pasa sus SMS a la siguiente activa que los tome o a la regla por defecto" : "Activarla (las demas activas siguen)" });
       const cb = el("input", { type: "checkbox", role: "switch", "aria-label": `Activar ${p.name}` });
       cb.checked = p.enabled;
       cb.addEventListener("change", () => {
@@ -100,6 +101,11 @@
       const ul = el("ul");
       for (const line of summary(p)) ul.append(el("li", null, line));
       body.append(ul);
+      const shadow = p.enabled ? CM.shadowedBy(policies, p) : null;
+      if (shadow) {
+        body.append(el("p", { class: "result bad", style: "margin:6px 0 0" },
+          `Nunca recibe SMS: "${shadow.name}" esta antes en el orden y toma todos los que tomaria esta. Subila con ↑ o acota "${shadow.name}".`));
+      }
       body.append(el("div", { class: "muted", style: "margin-top:6px;font-size:12px" }, `Editada ${fmtDate(p.updatedAt)}${p.updatedBy ? ` por ${p.updatedBy}` : ""}`));
       card.append(body);
 
@@ -110,11 +116,17 @@
         b.addEventListener("click", fn);
         tools.append(b);
       };
+      const i = policies.indexOf(p);
+      btn("↑", () => move(p, -1), { disabled: i === 0, aria: `Subir ${p.name} en el orden` });
+      btn("↓", () => move(p, 1), { disabled: i === policies.length - 1, aria: `Bajar ${p.name} en el orden` });
       btn("Editar", () => openEditor(p));
       btn("Borrar", () => remove(p), { cls: "danger" });
       card.append(tools);
       list.append(card);
     });
+
+    const cap = capacityNote();
+    if (cap) list.prepend(cap);
 
     if (policies.length === 0) {
       const empty = el("div", { class: "card" });
@@ -135,7 +147,7 @@
     body.append(el("div", { class: "title" }, "Por defecto"));
     const ul = el("ul");
     ul.append(el("li", null, anyActive
-      ? `SMS con link que no coinciden con la politica activa: se visita el ${defaultPercentage}% de cada ventana, al azar.`
+      ? `SMS con link que no toma ninguna politica activa: se visita el ${defaultPercentage}% de cada ventana, al azar.`
       : "No hay politica activa: el sistema esta en espera. No se piden SMS a Alaris ni se visita ningun link hasta que actives una."));
     const li = el("li");
     const a = el("a", { href: "#configuracion" }, "Cambiar en Configuracion");
@@ -146,12 +158,35 @@
     list.append(def);
   }
 
+  /**
+   * Con varias activas todas comparten el mismo worker: si los topes por hora
+   * suman mas de lo que alcanza a visitar, la cola crece y los clicks salen
+   * horas tarde. Estimado con lo medido en produccion (~1.800 por sesion y hora).
+   */
+  const VISITS_PER_SESSION_HOUR = 1800;
+  function capacityNote() {
+    const actives = policies.filter((p) => p.enabled && p.rules.selection.action === "visitar");
+    if (actives.length < 2) return null;
+    const capacity = workerConcurrency * VISITS_PER_SESSION_HOUR;
+    const uncapped = actives.filter((p) => p.rules.limits.perHour === null).map((p) => p.name);
+    const sum = actives.reduce((a, p) => a + (p.rules.limits.perHour || 0), 0);
+    const over = !uncapped.length && sum > capacity;
+    const box = el("div", { class: `info${uncapped.length || over ? " warn" : ""}` });
+    box.append(el("b", { class: "t" }, `${actives.length} politicas activas comparten el worker`));
+    const text = uncapped.length
+      ? `Sin tope por hora: ${uncapped.join(", ")}. Su cantidad depende del trafico y puede llenar la cola de las demas. `
+      : `Los topes por hora suman ${fmtNum(sum)}. `;
+    box.append(el("p", null, `${text}El worker visita unas ${fmtNum(capacity)} por hora con ${workerConcurrency} sesiones de Chromium (se atienden por orden de llegada).${over ? " Los topes pasan esa capacidad: la cola va a crecer." : ""}`));
+    return box;
+  }
+
   async function load() {
     try {
       const [data, st] = await Promise.all([api("/admin/policies"), strategies ? strategies : api("/admin/policies/strategies")]);
       strategies = st;
       policies = data.policies;
       defaultPercentage = data.defaultPercentage;
+      workerConcurrency = data.workerConcurrency || workerConcurrency;
       renderList();
       loadChanges();
     } catch (err) {
@@ -162,7 +197,7 @@
   async function loadDefaults() {
     // La primera de fabrica viene activa: es un cambio en ejecucion.
     const first = { name: "20% de cada ventana", rules: { selection: { action: "visitar", percentage: 20, base: "ventana", strategy: "intercalado" } } };
-    const repeatMode = await confirmChange(active(), first, "Cargar las politicas de fabrica");
+    const repeatMode = await confirmChange(null, first, "Cargar las politicas de fabrica");
     if (!repeatMode) return;
     try {
       const data = await api("/admin/policies/defaults", { method: "POST", body: { repeatMode } });
@@ -181,14 +216,13 @@
     return JSON.stringify(v);
   }
 
-  // ---------- Cambio de la politica activa (modal) ----------
+  // ---------- Cambios en las politicas activas (modal) ----------
 
-  const active = () => policies.find((p) => p.enabled) || null;
   const nameOf = (p) => (p ? `"${p.name}"` : "la regla por defecto");
 
   function effectsOf(target) {
     const sel = target ? target.rules.selection : null;
-    if (!target) return [`Todos los SMS de hoy pasan a la regla por defecto: ${defaultPercentage}% de cada ventana, al azar. Las ventanas que ya llegaron se vuelven a elegir con esa regla.`];
+    if (!target) return [`Sus SMS de hoy pasan a la siguiente politica activa que los tome o, si ninguna, a la regla por defecto (${defaultPercentage}% de cada ventana, al azar). Las demas activas no cambian.`];
     if (sel.action === "no_visitar") return ["Los SMS que coinciden dejan de visitarse; lo que ya estaba en cola o clickeado queda como esta."];
     if (sel.base === "dia_vencido") {
       return [
@@ -211,21 +245,30 @@
     return [`Las ventanas de hoy que ya llegaron se vuelven a elegir con esta politica (${sel.percentage}% de cada una, ${strategyLabel(sel.strategy).toLowerCase()}).`];
   }
 
+  // Varias activas: solo se re-eligen las politicas que ganan o pierden SMS.
+  const OTHERS_NOTE = "Toma los SMS que coinciden con sus reglas, salvo los que ya toma una activa de mayor prioridad (orden de la lista). Las demas activas solo se re-eligen si ganan o pierden SMS con el cambio.";
+
   /**
    * Muestra el aviso de cambio en ejecucion. Devuelve el modo elegido para
    * los SMS ya clickeados ("igual" | "doble") o null si se cancela.
    */
   function confirmChange(from, to, verb) {
     const dialog = $("pol-change-dialog");
-    $("pol-change-title").textContent = verb || "Cambiar la politica activa";
+    $("pol-change-title").textContent = verb || "Cambiar una politica activa";
     const samePolicy = from && to && from.id !== undefined && from.id === to.id;
     const pctOf = (p) => p.rules.selection.percentage;
-    $("pol-change-what").textContent = !samePolicy
-      ? `De ${nameOf(from)} a ${nameOf(to)}.`
-      : pctOf(from) !== pctOf(to)
-        ? `Misma politica, porcentaje ${pctOf(from)}% → ${pctOf(to)}%.`
-        : `Se cambian las reglas de ${nameOf(to)}.`;
-    $("pol-change-effects").replaceChildren(...effectsOf(to).map((t) => el("li", null, t)));
+    $("pol-change-what").textContent = !from && to
+      ? `Se activa ${nameOf(to)}, junto con las que ya estan activas.`
+      : from && !to
+        ? `Se apaga ${nameOf(from)}.`
+        : !samePolicy
+          ? `De ${nameOf(from)} a ${nameOf(to)}.`
+          : pctOf(from) !== pctOf(to)
+            ? `${nameOf(to)}: porcentaje ${pctOf(from)}% → ${pctOf(to)}%.`
+            : `Se cambian las reglas de ${nameOf(to)}.`;
+    const effects = effectsOf(to);
+    if (to && !samePolicy) effects.push(OTHERS_NOTE);
+    $("pol-change-effects").replaceChildren(...effects.map((t) => el("li", null, t)));
     dialog.querySelector('input[value="igual"]').checked = true;
     return new Promise((resolve) => {
       const done = (value) => {
@@ -247,19 +290,67 @@
     });
   }
 
+  /** Guarda el arreglo de orden elegido en el modal de bloqueo. `newId` reemplaza al "nueva". */
+  async function applyOrder(order, newId) {
+    const ids = order.map((id) => (id === NEW_ID ? newId : id));
+    const data = await api("/admin/policies/reorder", { method: "POST", body: { ids } });
+    policies = data.policies;
+  }
+  const NEW_ID = "nueva";
+
+  /** Error al guardar: combinacion invalida -> modal y lista recargada. */
+  async function failed(err) {
+    if (err.auth) return;
+    if (CM.isActiveSetError(err)) {
+      await CM.showActiveSetError(err);
+      await load();
+    } else showBanner(errorText(err), { error: true });
+  }
+
   async function toggle(p) {
-    const target = p.enabled ? null : p;
+    const enabling = !p.enabled;
+    let order = null;
+    if (enabling) {
+      const next = policies.map((x) => (x.id === p.id ? { ...x, enabled: true } : x));
+      const guard = await CM.guardActiveSet(next, { concurrency: workerConcurrency, verb: `Activar "${p.name}"` });
+      if (!guard.ok) return;
+      order = guard.order;
+    }
     // Apagar no pregunta nada: los SMS ya clickeados cuentan igual.
-    const repeatMode = p.enabled ? "igual" : await confirmChange(active(), target, `Activar "${p.name}"`);
+    const repeatMode = enabling ? await confirmChange(null, p, `Activar "${p.name}"`) : "igual";
     if (!repeatMode) return;
     try {
-      const data = await api("/admin/policies/active", { method: "POST", body: { id: target ? target.id : null, repeatMode } });
+      if (order) await applyOrder(order);
+      const data = await api(`/admin/policies/${p.id}/enabled`, { method: "POST", body: { enabled: enabling, repeatMode } });
       policies = data.policies;
       renderList();
       loadChanges();
       CM.refreshSideStatus();
-      if (!target) showBanner("Sin politica activa: el sistema queda en espera (no se piden SMS a Alaris ni se visitan links).");
+      if (!policies.some((x) => x.enabled)) showBanner("Sin politica activa: el sistema queda en espera (no se piden SMS a Alaris ni se visitan links).");
       if (data.windowChanged) showBanner("La ventana de ingesta paso a 1 hora (la semana de referencia elige sobre la hora entera).");
+    } catch (err) {
+      await failed(err);
+    }
+  }
+
+  /** Mueve una posicion en el orden (prioridad). Entre activas es un cambio en ejecucion. */
+  async function move(p, delta) {
+    const ids = policies.map((x) => x.id);
+    const i = ids.indexOf(p.id);
+    const j = i + delta;
+    if (j < 0 || j >= ids.length) return;
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+    const byId = new Map(policies.map((x) => [x.id, x]));
+    const guard = await CM.guardActiveSet(ids.map((id) => byId.get(id)), { concurrency: workerConcurrency, verb: "Cambiar el orden" });
+    if (!guard.ok) return;
+    try {
+      const data = await api("/admin/policies/reorder", { method: "POST", body: { ids: guard.order || ids } });
+      policies = data.policies;
+      renderList();
+      if (data.changeId) {
+        showBanner("Cambio el orden de las activas: los SMS de hoy que toman las dos pasan a la que quedo primero (se aplica en segundo plano).");
+        loadChanges();
+      }
     } catch (err) {
       if (!err.auth) showBanner(errorText(err), { error: true });
     }
@@ -268,7 +359,7 @@
   async function remove(p) {
     let repeatMode = "igual";
     if (p.enabled) {
-      repeatMode = await confirmChange(p, null, `Borrar "${p.name}" (es la activa)`);
+      repeatMode = await confirmChange(p, null, `Borrar "${p.name}" (esta activa)`);
       if (!repeatMode) return;
     } else if (!confirm(`¿Borrar la politica "${p.name}"? Los SMS que ya la tenian conservan la referencia.`)) {
       return;
@@ -286,6 +377,14 @@
 
   const CHANGE_STATUS = { pendiente: "Pendiente", aplicando: "Aplicando…", aplicado: "Aplicado", reemplazado: "Reemplazado", error: "Error" };
   let changesTimer = null;
+
+  function changeText(c) {
+    if (!c.fromName && !c.toName && c.affected && c.affected.length) return "Cambia el orden de las activas";
+    if (!c.fromName && c.toName) return `Se activa ${c.toName}`;
+    if (c.fromName && !c.toName) return `Se apaga ${c.fromName}`;
+    if (c.fromPolicyId !== null && c.fromPolicyId === c.toPolicyId) return `Cambian las reglas de ${c.toName}`;
+    return `${c.fromName || "Por defecto"} → ${c.toName || "en espera"}`;
+  }
 
   function changeResult(c) {
     if (c.error && c.status !== "aplicado") return `Error: ${c.error} (se reintenta solo)`;
@@ -305,13 +404,13 @@
         $("pol-changes"),
         [
           { label: "Cuando", cls: "time", render: (c) => `${fmtDate(c.createdAt)}${c.actor ? ` · ${c.actor}` : ""}` },
-          { label: "Cambio", cls: "text", render: (c) => `${c.fromName || "Por defecto"} → ${c.toName || "Por defecto"}` },
+          { label: "Cambio", cls: "text", render: changeText },
           { label: "Ya clickeados", render: (c) => (c.repeatMode === "doble" ? "otro click" : "cuentan igual") },
           { label: "Estado", render: (c) => CHANGE_STATUS[c.status] || c.status },
           { label: "Resultado", cls: "text", render: changeResult },
         ],
         changes,
-        "Todavia no se cambio la politica activa"
+        "Todavia no se cambio ninguna politica activa"
       );
       // Mientras se aplica, se actualiza solo.
       if (changes.some((c) => c.status === "pendiente" || c.status === "aplicando") && CM.currentView() === "politicas") {
@@ -394,7 +493,7 @@
     const enabled = el("input", { type: "checkbox", id: "pol-enabled", role: "switch" });
     enabled.checked = p.enabled;
     const enabledLabel = el("label", { class: "switch", style: "align-self:end;padding-bottom:8px" });
-    enabledLabel.append(enabled, el("span", { class: "track" }), document.createTextNode("Activa (apaga la que este activa)"));
+    enabledLabel.append(enabled, el("span", { class: "track" }), document.createTextNode("Activa (las demas activas siguen)"));
     form.append(el("div", { class: "fields", style: "margin-bottom:12px" }, null));
     form.lastChild.append(field("Nombre", name), enabledLabel);
 
@@ -609,22 +708,43 @@
         const was = editing;
         // Apagarla desde el editor tampoco pregunta (como el interruptor).
         const runtime = body.enabled && (!was || !was.enabled || stable(was.rules) !== stable(body.rules));
+        let order = null;
+        if (body.enabled) {
+          const mine = { ...(was || {}), ...body, id: was ? was.id : NEW_ID };
+          const next = was ? policies.map((x) => (x.id === was.id ? mine : x)) : [...policies, mine];
+          const guard = await CM.guardActiveSet(next, { concurrency: workerConcurrency, verb: `Guardar "${body.name}"` });
+          if (!guard.ok) return;
+          order = guard.order;
+        }
         if (runtime) {
-          const from = was && was.enabled ? was : active();
-          const verb = was && was.enabled ? `Cambiar las reglas de "${body.name}" (es la activa)` : `Activar "${body.name}"`;
+          const from = was && was.enabled ? was : null;
+          const verb = was && was.enabled ? `Cambiar las reglas de "${body.name}" (esta activa)` : `Activar "${body.name}"`;
           const repeatMode = await confirmChange(from, body.enabled ? body : null, verb);
           if (!repeatMode) return;
           body.repeatMode = repeatMode;
         }
-        const saved = editing
-          ? await api(`/admin/policies/${editing.id}`, { method: "PUT", body })
-          : await api("/admin/policies", { method: "POST", body });
+        let saved;
+        if (order && !editing) {
+          // Nueva que tiene que ir antes en el orden: se crea apagada, se
+          // ubica y recien ahi se prende (nunca queda activa tapada).
+          saved = await api("/admin/policies", { method: "POST", body: { ...body, enabled: false } });
+          await applyOrder(order, saved.id);
+          await api(`/admin/policies/${saved.id}/enabled`, { method: "POST", body: { enabled: true, repeatMode: body.repeatMode || "igual" } });
+        } else {
+          if (order) await applyOrder(order);
+          saved = editing
+            ? await api(`/admin/policies/${editing.id}`, { method: "PUT", body })
+            : await api("/admin/policies", { method: "POST", body });
+        }
         closeEditor();
         hideBanner();
         showBanner(`Politica "${body.name}" guardada.${saved.windowChanged ? " La ventana de ingesta paso a 1 hora." : ""}`);
         await load();
       } catch (err) {
-        errors.textContent = errorText(err);
+        if (CM.isActiveSetError(err)) {
+          await CM.showActiveSetError(err);
+          await load();
+        } else errors.textContent = errorText(err);
       }
     });
     CM.go("politicas", "editor");

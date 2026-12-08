@@ -11,6 +11,7 @@ import {
   deletePolicy,
   listChanges,
   setActivePolicy,
+  setPolicyEnabled,
   policiesCache,
   reorderPolicies,
   updatePolicy,
@@ -28,21 +29,22 @@ import { countsBetween } from "../db/minuteCountsRepo";
 import { linkRatio, referenceVolume } from "../policies/previousDay";
 import { periodStarts } from "../policies/schedule";
 import { reportsPool } from "../db/reportsPool";
+import { ActivePolicyConflictError } from "../policies/activeSet";
 
 // La base semana_referencia elige sobre la hora entera: ventanas de 60 min.
 const REFERENCE_WINDOW_MINUTES = 60;
 
 /**
- * Si quedo activa una semana_referencia, la ventana de ingesta pasa a 60 min
- * (auditado como cualquier cambio de configuracion). Devuelve si la cambio.
+ * Si quedo activa alguna semana_referencia, la ventana de ingesta pasa a 60
+ * min (auditado como cualquier cambio de configuracion). Devuelve si la cambio.
  */
 async function ensureHourWindow(actor: Actor): Promise<boolean> {
-  const active = policiesCache.active()[0];
-  const sel = active?.rules.selection;
-  if (!sel || sel.action !== "visitar" || sel.base !== "semana_referencia") return false;
+  const refs = policiesCache
+    .active()
+    .filter((p) => p.rules.selection.action === "visitar" && p.rules.selection.base === "semana_referencia");
+  if (refs.length === 0) return false;
   // Los 7 dias se piden ya, en segundo plano (para el grafico del Panel).
-  if (sel.weekStart) {
-    const weekStart = sel.weekStart;
+  for (const weekStart of new Set(refs.map((p) => p.rules.selection.weekStart).filter((w): w is string => Boolean(w)))) {
     void ensureWeek(weekStart, new Date()).catch((err) =>
       log.warn("politicas: no se pudo pedir la semana de referencia", { weekStart, error: errorMessage(err) })
     );
@@ -85,6 +87,10 @@ function fail(req: Request, res: Response, err: unknown): void {
     res.status(404).json({ error: err.message });
     return;
   }
+  if (err instanceof ActivePolicyConflictError) {
+    res.status(400).json({ error: "No se pueden combinar esas politicas activas", details: [err.message] });
+    return;
+  }
   const code = (err as { errno?: number })?.errno;
   if (code === 3024 || code === 1969) {
     res.status(503).json({ error: "La estimacion tardo demasiado: proba con menos horas" });
@@ -107,7 +113,7 @@ export const policiesRouter = Router();
 policiesRouter.get("/admin/policies", async (req, res) => {
   try {
     const policies = await policiesCache.refresh();
-    res.json({ policies, defaultPercentage: config.checker.clickPercentage });
+    res.json({ policies, defaultPercentage: config.checker.clickPercentage, workerConcurrency: config.worker.concurrency });
   } catch (err) {
     fail(req, res, err);
   }
@@ -142,8 +148,8 @@ policiesRouter.get("/admin/policies/strategies", (req, res) => {
 });
 
 /**
- * Deja activa una sola politica (id) o ninguna (null = regla por defecto).
- * El cambio se aplica sobre el contenido del dia en segundo plano.
+ * Deja activa solo una politica (id) o ninguna (null = en espera). La web
+ * prende y apaga de a una (POST /admin/policies/:id/enabled).
  */
 policiesRouter.post("/admin/policies/active", async (req, res) => {
   const body = z
@@ -161,7 +167,26 @@ policiesRouter.post("/admin/policies/active", async (req, res) => {
   }
 });
 
-/** Ultimos cambios de la politica activa y como quedaron aplicados. */
+/**
+ * Prende o apaga una politica sin tocar las demas: puede haber varias activas
+ * (una por cliente o campana). El cambio se aplica sobre el dia en segundo plano.
+ */
+policiesRouter.post("/admin/policies/:id/enabled", async (req, res) => {
+  const id = idParam.safeParse(req.params.id);
+  if (!id.success) return void res.status(404).json({ error: "Politica inexistente" });
+  const body = z.object({ enabled: z.boolean(), repeatMode: z.enum(REPEAT_MODES).default("igual") }).safeParse(req.body);
+  if (!body.success) return invalid(res, body.error);
+  try {
+    const saved = await setPolicyEnabled(id.data, body.data.enabled, actorFrom(req), new Date(), body.data.repeatMode);
+    const windowChanged = await ensureHourWindow(actorFrom(req));
+    applyIfChanged(saved.changeId);
+    res.json({ policies: policiesCache.list(), changeId: saved.changeId, windowChanged });
+  } catch (err) {
+    fail(req, res, err);
+  }
+});
+
+/** Ultimos cambios en las politicas activas y como quedaron aplicados. */
 policiesRouter.get("/admin/policies/changes", async (req, res) => {
   try {
     res.json({ changes: await listChanges(10) });
@@ -301,8 +326,9 @@ policiesRouter.post("/admin/policies/reorder", async (req, res) => {
   const body = z.object({ ids: z.array(z.number().int().positive()).max(500) }).safeParse(req.body);
   if (!body.success) return invalid(res, body.error);
   try {
-    await reorderPolicies(body.data.ids, actorFrom(req));
-    res.json({ policies: policiesCache.list() });
+    const saved = await reorderPolicies(body.data.ids, actorFrom(req));
+    applyIfChanged(saved.changeId);
+    res.json({ policies: policiesCache.list(), changeId: saved.changeId });
   } catch (err) {
     fail(req, res, err);
   }
@@ -317,19 +343,21 @@ policiesRouter.post("/admin/policies/preview", async (req, res) => {
     let policies: Policy[] = await policiesCache.refresh();
     const draft = body.data.draft;
     if (draft) {
-      // Como hay una sola activa, se estima como si la politica en edicion
-      // fuera LA activa (este prendida o no): las demas no cuentan.
+      // Se estima con la politica en edicion activa (este prendida o no), en
+      // su lugar de prioridad (una nueva va al final), junto a las demas
+      // activas: lo que toma otra de mayor prioridad no le llega.
+      const existing = draft.id === undefined ? null : policies.find((p) => p.id === draft.id) ?? null;
       const asPolicy: Policy = {
         id: draft.id ?? -1,
         name: draft.name,
         enabled: true,
-        priority: Number.MAX_SAFE_INTEGER,
+        priority: existing?.priority ?? Number.MAX_SAFE_INTEGER,
         rules: draft.rules,
         createdAt: new Date(),
         updatedAt: new Date(),
         updatedBy: null,
       };
-      policies = [...policies.filter((p) => p.id !== draft.id).map((p) => ({ ...p, enabled: false })), asPolicy];
+      policies = [...policies.filter((p) => p.id !== draft.id), asPolicy].sort((a, b) => a.priority - b.priority || a.id - b.id);
     }
     res.json(await previewRecent(policies, config.checker.clickPercentage, body.data.hours));
   } catch (err) {

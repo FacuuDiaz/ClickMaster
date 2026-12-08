@@ -157,9 +157,11 @@ cada una relee la tabla cada 30 s.
 
 ### Políticas
 
-Se evalúan por prioridad y **gana la primera que coincide**. Un SMS con
-link que no coincide con ninguna usa el porcentaje por defecto
-(`CLICK_PERCENTAGE`, al azar sobre cada ventana).
+Puede haber **varias activas a la vez**, una por cliente o campaña (filtrando
+por cliente, sender o dominio), cada una con su porcentaje, topes, horario y
+opciones de visita. Se evalúan por prioridad (el orden de la lista) y **gana
+la primera activa que coincide**. Un SMS con link que no toma ninguna usa el
+porcentaje por defecto (`CLICK_PERCENTAGE`, al azar sobre cada ventana).
 
 **Primero llega todo, después se elige.** Durante la ingesta cada SMS nuevo
 queda `skipped` con `skip_reason = en_seleccion` y su `policy_id`. Cuando el
@@ -225,27 +227,50 @@ Cada política define:
 - **Cómo visita:** permanencia, timeout, intentos máximos y bloqueo de
   recursos (pisan a los globales).
 
-**Una sola activa.** Prender una apaga la que estaba (también lo garantiza el
-servidor: `setActivePolicy`, y al arrancar `ensureSingleActive` deja solo la
-primera si había varias). **Sin ninguna activa el sistema queda en espera:**
+**Varias activas.** Cada interruptor prende o apaga solo esa política
+(`POST /admin/policies/:id/enabled`, `setPolicyEnabled`); `POST
+/admin/policies/active` sigue disponible y deja activa solo una. La cuota de
+las bases con referencia (día anterior, semana de referencia) usa la
+proporción de **cada** política: SMS que tomó ÷ SMS que llegaron, contados por
+minuto en `ingest_minute_policy_counts` y solo en los minutos en que estuvo
+activa (un cliente activado a la tarde no hereda la mañana). Así, si un
+cliente es el 30 % del tráfico de hoy, su X % se calcula sobre el 30 % del
+volumen de referencia. Con una de **semana de referencia** activa (modo
+descarte: solo se guardan los elegidos) no se pueden activar otras de **día
+vencido** ni **semana anterior**, que necesitan todos los SMS guardados. Tampoco
+se puede dejar una activa **tapada**: otra activa antes en el orden toma todos
+los SMS que tomaría ella (por ejemplo, una sin filtro arriba de una de un
+cliente), así que nunca recibiría nada. El servidor rechaza crear, editar,
+prender o reordenar si queda así (400, `src/policies/activeSet.ts`), y la web
+lo chequea antes de enviar: muestra un modal de bloqueo con el arreglo cuando
+lo hay ("poner X primero y seguir"). Si igual aparece una combinación inválida
+(editada a mano en la base), **todo queda en espera** como sin activas
+(`policy.problem` en `/admin/status`, `worker.waiting = "politicas_invalidas"`)
+y el Panel muestra **Bloqueado** con el motivo. Todas comparten el worker: si
+los topes por hora suman más de lo que alcanza a visitar, la web pide
+confirmar.
+**Sin ninguna activa el sistema queda en espera:**
 la ingesta automática y la manual (`/sync`, reprocesar y pedir capturas → 409) no le
 piden nada a Alaris, no se elige nada (ni día vencido ni retome) y el worker no
 toma SMS de la cola. Las ventanas no se saltean: al activar una, la ingesta
-retoma desde el cursor. `/admin/status` lo muestra en `policy.active = null` y
-`worker.waiting = "sin_politica"`. Los clicks manuales de una URL (no son SMS)
-siguen funcionando. Con una activa, los SMS que no coinciden con ella usan la
-regla por defecto.
+retoma desde el cursor. `/admin/status` lo muestra en `policy.actives = []`
+(`policy.active` = la de mayor prioridad) y `worker.waiting =
+"sin_politica"`. Los clicks manuales de una URL (no son SMS) siguen
+funcionando.
 
-**Cambios en ejecución.** Activar otra, desactivar la activa, borrarla o
+**Cambios en ejecución.** Activar una, apagar una activa, borrarla o
 editar sus reglas registra un cambio en `policy_changes` y lo aplica en
 segundo plano (`src/policies/retake.ts`, con el lock de ingesta) sobre **todo
 el contenido del día en curso** (desde las 00:00, hora de Alaris):
 
-1. Re-asigna los SMS de hoy (leyendo `sms_content`) a la política nueva. Los
-   salteados vuelven a `en_seleccion`; lo que ya está en cola o clickeado
+1. Re-asigna los SMS de hoy (leyendo `sms_content`) a las activas, por orden.
+   Los salteados vuelven a `en_seleccion`; lo que ya está en cola o clickeado
    conserva su estado.
 2. Vuelve a elegir las ventanas de hoy que ya llegaron (base "día vencido": se
-   elige mañana al cerrar el día, sobre todos los SMS de hoy).
+   elige mañana al cerrar el día, sobre todos los SMS de hoy), **solo de las
+   políticas afectadas**: la del cambio y las que ganaron o perdieron SMS al
+   re-asignar. Los demás clientes no se vuelven a sortear. Si hay varios
+   cambios pendientes se aplican juntos (`policy_changes.affected`).
 
 Antes de confirmar, la web muestra un aviso para elegir qué pasa si la regla
 nueva vuelve a elegir un SMS ya clickeado (`repeat_mode`):
@@ -268,11 +293,22 @@ acumulado del día de la política (`carriedCount`): 10 ventanas de 2 SMS al
 Los topes por hora/día cuentan por el momento en que se eligió el SMS
 (`sms_processing.selected_at`), no por cuándo se ingestó: así "día vencido" y
 el retome del día los respetan. Una política creada sin `enabled` nace
-apagada. La vista previa estima como si la política en edición fuera la activa.
+apagada. La vista previa estima con la política en edición activa, en su
+lugar del orden y junto a las demás activas.
 
-**Panel (vista básica):** además de la petición a Alaris, permite elegir la
-política activa (o "ninguna": en espera) y cambiar su porcentaje; activar otra
-o cambiar el porcentaje pasa por el mismo aviso de cambio en ejecución.
+**Panel (vista básica):** además de la petición a Alaris, lista las
+políticas con un interruptor y su porcentaje: prender una o cambiar un
+porcentaje pasa por el mismo aviso de cambio en ejecución. Cada fila muestra
+el avance de hoy (clicks contra objetivo, en cola, visitas de la última hora).
+
+**Qué hace el worker por política:** Operación → Estado tiene la tabla "Por
+política" (visitando ahora, visitas de la última hora con y sin 200, clicks de
+hoy contra objetivo, cola y proyección; el objetivo es el mismo cálculo de
+Reportes → Cumplimiento) y "Visitando ahora" (política, sitio y hace cuánto,
+una fila por sesión de Chromium). Lo en vivo sale de la memoria del worker
+(`status().current` / `byPolicy`). Reportes → Registros muestra y filtra la
+política en las dos listas (en "Links verificados" es la asignada al SMS hoy:
+un retome la puede haber cambiado después de la visita).
 
 Endpoints: `POST /admin/policies/active {id|null, repeatMode}`,
 `GET /admin/policies/changes`; `POST`/`PUT`/`DELETE` de políticas aceptan
@@ -629,6 +665,7 @@ reiniciar. Las principales:
 | `policies` | esta app | Políticas; las reglas van en un JSON validado con zod |
 | `edr_captures` | esta app | Respuestas de Alaris guardadas temporalmente (gzip) |
 | `app_starts` | esta app | Un registro por arranque del proceso, con latido: detecta caídas |
+| `ingest_minute_counts` / `ingest_minute_policy_counts` | esta app | SMS por minuto (total, con link) / cuántos tomó cada política activa |
 
 Todo lo auxiliar se crea o migra al arrancar (`src/db/schema.ts`), de
 forma aditiva e idempotente. No hay FK a `sms_content` a propósito: no

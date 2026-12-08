@@ -18,7 +18,8 @@
   let timer = null;
   let status = null;
   let settings = new Map(); // key -> vista de /admin/settings
-  let policies = []; // de /admin/policies (una sola activa)
+  let policies = []; // de /admin/policies (puede haber varias activas)
+  let workerConcurrency = 4; // para el aviso de capacidad
   let busy = false;
 
   // ---------- Estado ----------
@@ -66,9 +67,11 @@
     }
     btn.disabled = busy;
 
-    // Sin politica activa no corre nada, este prendido o no.
-    const waiting = !s.policy || !s.policy.active;
+    // Sin politica activa (o con activas mal configuradas) no corre nada, este prendido o no.
+    const blocked = Boolean(s.policy && s.policy.problem);
+    const waiting = !s.policy || !s.policy.active || blocked;
     $("home-policy").hidden = !waiting;
+    $("home-policy").textContent = blocked ? "Corregir politicas" : "Elegir politica";
     $("home-sync-btn").disabled = waiting;
     $("home-sync-btn").title = waiting ? "No hay politica activa: no se le pide nada a Alaris" : "";
     if (waiting) {
@@ -76,12 +79,18 @@
       title.textContent = "En espera";
       sub.textContent = "No hay politica activa: no se piden SMS a Alaris ni se visitan links. Cuando actives una, retoma donde quedo.";
     }
+    if (blocked) {
+      dot.className = "home-dot bad";
+      title.textContent = "Bloqueado";
+      sub.textContent = `Las politicas activas estan mal configuradas, asi que no se piden SMS a Alaris ni se visitan links hasta corregirlas (retoma donde quedo). ${s.policy.problem}.`;
+      $("home-sync-btn").title = "Politicas activas mal configuradas: no se le pide nada a Alaris";
+    }
 
     const run = s.lastRun;
     const q = s.queue;
     const tick = s.scheduler.lastTick;
     const facts = [
-      ["Politica activa", s.policy && s.policy.active ? s.policy.active.name : "ninguna (en espera)"],
+      activesFact(s.policy),
       ["Consulta a Alaris", s.scheduler.windowMinutes ? `cada ${windowText(s.scheduler.windowMinutes)}` : "—"],
       ["Ultima consulta", run ? `${fmtAgo(run.finishedAt || run.startedAt || run.windowEnd)} · ${RUN_STATUS[run.status] || run.status}` : "todavia ninguna"],
       ["SMS en la ultima", run ? fmtNum(run.recordsReceived) : "—"],
@@ -101,6 +110,12 @@
       })
     );
     $("home-updated").textContent = `Actualizado ${fmtDate(s.generatedAt)}`;
+  }
+
+  function activesFact(policy) {
+    const list = (policy && policy.actives) || (policy && policy.active ? [policy.active] : []);
+    if (!list.length) return ["Politicas activas", "ninguna (en espera)"];
+    return [list.length === 1 ? "Politica activa" : `Politicas activas (${list.length})`, list.map((p) => p.name).join(", ")];
   }
 
   // Heap de Node: si llega al 100 % la app se cae y Docker la reinicia.
@@ -132,7 +147,9 @@
   async function refresh() {
     clearTimeout(timer);
     try {
-      renderStatus(await api("/admin/status"));
+      const [st, cmp] = await Promise.all([api("/admin/status"), api("/dashboard/compliance", { params: { days: 1 } }).catch(() => null)]);
+      renderStatus(st);
+      fillToday(st, cmp);
     } catch (err) {
       if (!err.auth) showBanner(errorText(err), { error: true });
     }
@@ -217,102 +234,162 @@
     return { set, errors };
   }
 
-  // ---------- Politica activa y su porcentaje ----------
+  // ---------- Politicas activas (una por cliente o campana) y su porcentaje ----------
 
   const BASE_TEXT = {
     ventana: "de cada ventana",
     dia_vencido: "del dia anterior (se elige al cerrar el dia)",
     semana_anterior: "del mismo dia de la semana anterior, repartido en el dia",
     dia_anterior: "de lo que se mando ayer, hora por hora",
-    semana_referencia: "de la misma hora y dia de la semana de referencia (solo se guardan los elegidos, ventana de 1 hora)",
+    semana_referencia: "de la misma hora y dia de la semana de referencia",
   };
-  const activePolicy = () => policies.find((p) => p.enabled) || null;
-  const selectedPolicy = () => policies.find((p) => String(p.id) === $("home-policy-select").value) || null;
+  const isVisiting = (p) => p.rules.selection.action === "visitar";
+  // La semana de referencia del grafico: la primera activa con esa base.
+  const weekPolicy = () => policies.find((p) => p.enabled && isVisiting(p) && p.rules.selection.base === "semana_referencia") || null;
 
   function describe(p) {
-    if (!p) return "Sin politica activa no se piden SMS a Alaris ni se visita ningun link (en espera).";
     const sel = p.rules.selection;
-    if (sel.action === "no_visitar") return "Esta politica no visita los SMS que toma.";
-    return `Visita el ${sel.percentage}% ${BASE_TEXT[sel.base]}, estrategia ${sel.strategy}. El resto de las reglas se cambia en la vista avanzada.`;
+    const m = p.rules.match;
+    const who = [...m.clients, ...m.senders, ...m.domains];
+    const scope = who.length ? `Toma: ${who.slice(0, 3).join(", ")}${who.length > 3 ? "…" : ""}. ` : "Toma todos los SMS con link. ";
+    if (!isVisiting(p)) return `${scope}No visita los SMS que toma.`;
+    return `${scope}Visita ese porcentaje ${BASE_TEXT[sel.base]}.`;
   }
 
+  /** Una fila por politica: interruptor, nombre y porcentaje. */
   function fillPolicy() {
-    const select = $("home-policy-select");
-    select.replaceChildren(
-      el("option", { value: "" }, "Ninguna (en espera)"),
-      ...policies.map((p) => el("option", { value: String(p.id) }, p.name))
+    const box = $("home-policies");
+    if (!policies.length) {
+      box.replaceChildren(el("p", { class: "muted" }, "No hay politicas. Crealas en la vista avanzada (Politicas)."));
+      return;
+    }
+    box.replaceChildren(
+      ...policies.map((p) => {
+        const row = el("div", { class: "home-pol", "data-id": String(p.id) });
+        const sw = el("label", { class: "switch", title: "Activa: decide que se visita de los SMS que toma" });
+        const cb = el("input", { type: "checkbox", "data-pol-on": "", "aria-label": `${p.name} activa` });
+        cb.checked = p.enabled;
+        sw.append(cb, el("span", { class: "track" }));
+        const pct = el("input", { type: "number", min: "0", max: "100", step: "0.1", "data-pol-pct": "", "aria-label": `Porcentaje de ${p.name}` });
+        pct.disabled = !isVisiting(p);
+        pct.value = isVisiting(p) ? String(p.rules.selection.percentage) : "";
+        const name = el("div", { class: "home-pol-name" });
+        name.append(el("b", null, p.name), el("span", { class: "muted" }, describe(p)));
+        const shadow = p.enabled ? CM.shadowedBy(policies, p) : null;
+        if (shadow) name.append(el("span", { class: "bad-text" }, `Nunca recibe SMS: "${shadow.name}" esta antes y toma todo. Cambia el orden en Politicas.`));
+        // Avance de hoy (se completa en cada refresco, sin rehacer la fila).
+        name.append(el("span", { class: "home-pol-today", "data-pol-today": "" }));
+        const pctBox = el("label", { class: "home-pol-pct" });
+        pctBox.append(pct, document.createTextNode("%"));
+        row.append(sw, name, pctBox);
+        return row;
+      })
     );
-    const active = activePolicy();
-    select.value = active ? String(active.id) : "";
-    syncPolicyPct();
   }
 
-  /** Al elegir otra politica, el porcentaje muestra el de esa politica. */
-  function syncPolicyPct() {
-    const p = selectedPolicy();
-    const pct = $("home-policy-pct");
-    const usable = p && p.rules.selection.action === "visitar";
-    pct.disabled = !usable;
-    pct.value = usable ? String(p.rules.selection.percentage) : "";
-    const note = $("home-policy-note");
-    note.hidden = false;
-    note.textContent = describe(p);
+  let lastToday = null;
+  /** "Hoy: 120 de 500 clicks (24 %) · 300 en cola · 85 visitas en la ultima hora" en cada fila. */
+  function fillToday(st, cmp) {
+    if (st && cmp) lastToday = { st, cmp };
+    if (!lastToday) return;
+    const today = new Map(((lastToday.cmp.days && lastToday.cmp.days[0] && lastToday.cmp.days[0].policies) || []).map((c) => [c.policyId, c]));
+    const worker = new Map((lastToday.st.worker.byPolicy || []).map((w) => [w.policyId, w]));
+    for (const row of $("home-policies").querySelectorAll(".home-pol")) {
+      const id = Number(row.dataset.id);
+      const span = row.querySelector("[data-pol-today]");
+      const p = policies.find((x) => x.id === id);
+      if (!span || !p) continue;
+      const c = today.get(id);
+      const w = worker.get(id);
+      const parts = [];
+      if (c) {
+        if (c.state === "esperando_cierre") parts.push(`hoy: ${fmtNum(c.stats.candidates)} SMS, se eligen al cerrar el dia`);
+        else parts.push(`hoy: ${fmtNum(c.stats.clickedSms)} de ${fmtNum(c.target)} clicks${c.compliance === null ? "" : ` (${Math.round(c.compliance * 100)} %)`}`);
+        if (c.stats.queued) parts.push(`${fmtNum(c.stats.queued)} en cola`);
+      }
+      if (w && (w.lastHour || w.current)) parts.push(`${fmtNum(w.lastHour)} visitas en la ultima hora${w.current ? ` · visitando ${w.current}` : ""}`);
+      if (!parts.length && p.enabled) parts.push("hoy: todavia sin SMS");
+      span.textContent = parts.length ? parts.join(" · ") : "";
+      const behind = c && c.projection && !c.projection.onTrack;
+      span.classList.toggle("warn", Boolean(behind));
+      span.title = behind ? "Con el ritmo de la ultima hora el worker no llega a visitar la cola antes del cierre" : "";
+    }
   }
 
-  /** { target, pct, changed, error } respecto de lo vigente. */
+  /** Cambios respecto de lo vigente y errores de los porcentajes. */
   function policyState() {
-    const p = selectedPolicy();
-    const active = activePolicy();
-    const field = $("home-policy-pct").closest(".field");
-    let pct = null;
-    let error = null;
-    if (p && p.rules.selection.action === "visitar") {
-      const text = $("home-policy-pct").value.trim();
-      pct = text === "" ? NaN : Number(text);
-      if (!Number.isFinite(pct) || pct < 0 || pct > 100) error = "entre 0 y 100";
+    const changes = [];
+    const errors = [];
+    for (const row of $("home-policies").querySelectorAll(".home-pol")) {
+      const p = policies.find((x) => String(x.id) === row.dataset.id);
+      if (!p) continue;
+      const enabled = row.querySelector("[data-pol-on]").checked;
+      const input = row.querySelector("[data-pol-pct]");
+      let pct = null;
+      let error = null;
+      if (isVisiting(p)) {
+        const text = input.value.trim();
+        pct = text === "" ? NaN : Number(text);
+        if (!Number.isFinite(pct) || pct < 0 || pct > 100) error = `${p.name}: porcentaje entre 0 y 100`;
+      }
+      const toggled = enabled !== p.enabled;
+      const pctChanged = !error && pct !== null && pct !== p.rules.selection.percentage;
+      row.classList.toggle("changed", toggled || pctChanged);
+      input.classList.toggle("bad", Boolean(error));
+      if (error) errors.push(error);
+      else if (toggled || pctChanged) changes.push({ policy: p, enabled, pct, toggled, pctChanged });
     }
-    let errNode = field.querySelector(".err");
-    if (error) {
-      if (!errNode) field.append((errNode = el("span", { class: "err" })));
-      errNode.textContent = error;
-    } else if (errNode) {
-      errNode.remove();
-    }
-    const switching = (p ? p.id : null) !== (active ? active.id : null);
-    const pctChanged = !error && pct !== null && pct !== p.rules.selection.percentage;
-    $("home-policy-select").closest(".field").classList.toggle("changed", switching);
-    field.classList.toggle("changed", pctChanged);
-    return { target: p, pct, switching, pctChanged, error };
+    return { changes, errors };
   }
 
   /**
-   * Aplica el cambio de politica. Activar otra o cambiar el % de la activa
-   * pasa por el mismo aviso que en Politicas; apagarla no pregunta.
+   * Aplica los cambios de politicas de a uno, con el mismo aviso que en
+   * Politicas (apagar no pregunta). Devuelve cuantos aplico, o null si se
+   * cancelo antes de aplicar alguno.
    */
   async function savePolicy(state) {
-    const { target, pct, switching, pctChanged } = state;
-    if (!switching && !pctChanged) return false;
-    if (!target) {
-      await api("/admin/policies/active", { method: "POST", body: { id: null, repeatMode: "igual" } });
-      return true;
+    // Antes de tocar nada: como quedarian las politicas. Si no se pueden usar
+    // se bloquea (modal con el arreglo, si hay); si pasan la capacidad, confirmar.
+    const byId = new Map(state.changes.map((c) => [c.policy.id, c]));
+    const next = policies.map((p) => {
+      const c = byId.get(p.id);
+      if (!c) return p;
+      return { ...p, enabled: c.enabled, rules: { ...p.rules, selection: { ...p.rules.selection, ...(c.pctChanged ? { percentage: c.pct } : {}) } } };
+    });
+    const guard = await CM.guardActiveSet(next, { concurrency: workerConcurrency, verb: "Guardar" });
+    if (!guard.ok) return null;
+    let order = guard.order;
+    let applied = 0;
+    // Primero los que se apagan: prender uno antes de apagar el que lo tapa seria invalido.
+    const changes = [...state.changes].sort((a, b) => Number(a.enabled) - Number(b.enabled));
+    for (const { policy: p, enabled, pct, toggled, pctChanged } of changes) {
+      const rules = { ...p.rules, selection: { ...p.rules.selection, ...(pctChanged ? { percentage: pct } : {}) } };
+      if (!enabled) {
+        if (pctChanged) await api(`/admin/policies/${p.id}`, { method: "PUT", body: { name: p.name, enabled: false, rules, repeatMode: "igual" } });
+        else await api(`/admin/policies/${p.id}/enabled`, { method: "POST", body: { enabled: false, repeatMode: "igual" } });
+        applied++;
+        continue;
+      }
+      const verb = toggled ? `Activar "${p.name}"` : `Cambiar el porcentaje de "${p.name}"`;
+      const repeatMode = await CM.confirmPolicyChange(toggled ? null : p, { ...p, rules }, verb);
+      if (!repeatMode) return applied ? applied : null; // cancelado
+      if (order) {
+        // El arreglo del orden elegido en el modal, justo antes de prender.
+        await api("/admin/policies/reorder", { method: "POST", body: { ids: order } });
+        order = null;
+      }
+      if (pctChanged) await api(`/admin/policies/${p.id}`, { method: "PUT", body: { name: p.name, enabled: true, rules, repeatMode } });
+      else await api(`/admin/policies/${p.id}/enabled`, { method: "POST", body: { enabled: true, repeatMode } });
+      applied++;
     }
-    const rules = { ...target.rules, selection: { ...target.rules.selection, ...(pctChanged ? { percentage: pct } : {}) } };
-    const verb = switching ? `Activar "${target.name}"` : `Cambiar el porcentaje de "${target.name}" (es la activa)`;
-    const repeatMode = await CM.confirmPolicyChange(activePolicy(), { ...target, rules }, verb);
-    if (!repeatMode) return null; // cancelado
-    if (pctChanged) {
-      await api(`/admin/policies/${target.id}`, { method: "PUT", body: { name: target.name, enabled: true, rules, repeatMode } });
-    } else {
-      await api("/admin/policies/active", { method: "POST", body: { id: target.id, repeatMode } });
-    }
-    return true;
+    return applied;
   }
 
   function markChanges() {
     const { set, errors } = collect();
     const pol = policyState();
-    if (pol.error) errors.push(`Porcentaje de la politica: ${pol.error}`);
-    const n = Object.keys(set).length + (pol.switching ? 1 : 0) + (pol.pctChanged ? 1 : 0);
+    errors.push(...pol.errors);
+    const n = Object.keys(set).length + pol.changes.length;
     $("home-save").disabled = n === 0 || errors.length > 0;
     $("home-undo").disabled = n === 0 && errors.length === 0;
     $("home-form-result").textContent = errors.length ? "" : n ? `${n} cambio${n === 1 ? "" : "s"} sin guardar` : "";
@@ -324,9 +401,11 @@
       const [data, pol] = await Promise.all([api("/admin/settings"), api("/admin/policies")]);
       settings = new Map(data.settings.map((s) => [s.key, s]));
       policies = pol.policies;
+      workerConcurrency = pol.workerConcurrency || workerConcurrency;
       fillPolicy();
+      fillToday();
       fillForm();
-      CM.homeWeek.load(activePolicy());
+      CM.homeWeek.load(weekPolicy());
     } catch (err) {
       if (!err.auth) showBanner(errorText(err), { error: true });
     }
@@ -336,12 +415,21 @@
     e.preventDefault();
     const { set, errors } = collect();
     const pol = policyState();
-    if (errors.length || pol.error) return;
-    if (Object.keys(set).length === 0 && !pol.switching && !pol.pctChanged) return;
+    if (errors.length || pol.errors.length) return;
+    if (Object.keys(set).length === 0 && pol.changes.length === 0) return;
     $("home-save").disabled = true;
     try {
       // Primero la politica (puede cancelarse en el aviso); despues la peticion.
-      const policyResult = await savePolicy(pol);
+      let policyResult;
+      try {
+        policyResult = await savePolicy(pol);
+      } catch (err) {
+        if (!CM.isActiveSetError(err)) throw err;
+        await CM.showActiveSetError(err);
+        await loadSettings();
+        $("home-save").disabled = false;
+        return;
+      }
       if (policyResult === null) {
         $("home-save").disabled = false;
         return;
@@ -406,15 +494,15 @@
     fillPolicy();
     fillForm();
   });
-  $("home-policy-select").addEventListener("change", syncPolicyPct);
   $("home-sync").addEventListener("submit", sync);
   for (const b of document.querySelectorAll("[data-home-range]")) {
     b.addEventListener("click", () => presetRange(Number(b.dataset.homeRange)));
   }
-  // En espera: el selector de politica esta en el mismo Panel.
+  // En espera: las politicas se prenden en el mismo Panel.
   $("home-policy").addEventListener("click", () => {
-    $("home-policy-select").focus();
-    $("home-policy-select").scrollIntoView({ block: "center" });
+    $("home-policies").scrollIntoView({ block: "center" });
+    const first = $("home-policies").querySelector("[data-pol-on]");
+    if (first) first.focus();
   });
   $("home-advanced").addEventListener("click", (e) => {
     e.preventDefault();

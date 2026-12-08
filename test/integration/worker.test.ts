@@ -58,6 +58,35 @@ after(() => pool.end());
 beforeEach(resetTables);
 
 describe("worker de verificacion", () => {
+  test("informa que esta visitando y lo de la ultima hora, por politica", async () => {
+    await seed(["ok", "ok", "404"]);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    let started = 0;
+    const worker = new ProcessingWorker({
+      settings: fastSettings,
+      visit: async (url) => {
+        started++;
+        await gate;
+        return url.endsWith("/404") ? visit("http_4xx", 404) : visit("cargada");
+      },
+    });
+    await worker.start();
+    await until(async () => started === 3);
+    const during = worker.status();
+    assert.equal(during.current.length, 3);
+    assert.ok(during.current.every((v) => v.domain === "test.local" && v.policyId === null));
+    assert.deepEqual(during.byPolicy.map((r) => [r.policyId, r.current]), [[null, 3]]);
+    release();
+    await until(async () => (await unfinished()) === 0);
+    await worker.stop();
+    const done = worker.status();
+    assert.equal(done.current.length, 0);
+    assert.deepEqual(done.byPolicy.map((r) => [r.policyId, r.lastHour, r.lastHour200]), [[null, 3, 2]]);
+    // Lo de hace mas de una hora ya no cuenta.
+    assert.deepEqual(worker.byPolicy(Date.now() + 3_700_000), []);
+  });
+
   test("drena la cola respetando la concurrencia y el resultado de cada visita", async () => {
     await seed(["ok", "ok", "ok", "ok", "ok", "404", "ok", "ok", "ok", "ok"]);
     let active = 0;

@@ -94,7 +94,7 @@
         <div class="home-grid">
           <div class="card">
             <h2>Peticion a Alaris</h2>
-            <p class="desc">Que SMS se piden, cada cuanto y que politica decide cuales visitar. Se aplica en caliente, sin reiniciar.</p>
+            <p class="desc">Que SMS se piden, cada cuanto y que politicas deciden cuales visitar. Se aplica en caliente, sin reiniciar.</p>
             <form id="home-form" class="home-form" novalidate>
               <label class="field">Producto (client_product_id)
                 <input type="text" id="home-product" placeholder="todos" autocomplete="off">
@@ -105,19 +105,16 @@
               <label class="field">Consultar cada
                 <select id="home-window"></select>
               </label>
-              <label class="field">Politica activa
-                <select id="home-policy-select"></select>
-              </label>
-              <label class="field">Porcentaje de la politica
-                <input type="number" id="home-policy-pct" min="0" max="100" step="0.1">
-              </label>
+              <div class="field home-policies-field">Politicas activas (una por cliente o campana)
+                <div class="home-policies" id="home-policies"></div>
+                <span class="muted">Cada SMS va a la primera activa que lo toma, en el orden de Politicas. Lo que no toma ninguna usa el porcentaje por defecto.</span>
+              </div>
               <div class="form-row home-form-actions">
                 <button class="btn primary" type="submit" id="home-save" disabled>Guardar</button>
                 <button class="btn" type="button" id="home-undo" disabled>Deshacer</button>
                 <span class="result" id="home-form-result" style="margin:0"></span>
               </div>
             </form>
-            <p class="muted" id="home-policy-note" hidden></p>
           </div>
 
           <div class="card">
@@ -317,7 +314,7 @@
             <div class="tbl-tools">
               <span class="form-row" style="margin:0">
                 <select id="tbl-filter" aria-label="Filtrar"></select>
-                <select id="tbl-policy" aria-label="Filtrar por politica" hidden></select>
+                <select id="tbl-policy" aria-label="Filtrar por politica"></select>
                 <button class="btn" type="button" id="sf-toggle" aria-expanded="false" aria-controls="sf-form">Filtros <span class="badge" id="sf-count" hidden></span></button>
               </span>
               <span class="range-label" id="tbl-info"></span>
@@ -419,6 +416,13 @@
               <div class="result" id="ops-recover-result"></div>
             </div>
           </section>
+          <div class="card" style="margin-bottom:14px">
+            <h2>Por politica</h2>
+            <p class="desc">Que hizo el worker para cada politica: visitas en curso, en la ultima hora y el avance de hoy contra su objetivo (el mismo calculo que Reportes → Cumplimiento). El worker es uno solo y atiende la cola por orden de llegada, mezclando las politicas.</p>
+            <div class="scroll tbl-wrap" id="ops-policies"></div>
+            <h2 style="margin-top:14px">Visitando ahora</h2>
+            <div class="scroll tbl-wrap" id="ops-current"></div>
+          </div>
           <details class="howto">
             <summary>¿Que es "recuperar reservas"?</summary>
             <div class="body">
@@ -488,26 +492,26 @@
           <div>
             <p class="eyebrow">Reglas</p>
             <h1>Politicas</h1>
-            <p class="lede">Deciden que SMS se visitan, cuantos, cuando y como. Hay una sola activa a la vez.</p>
+            <p class="lede">Deciden que SMS se visitan, cuantos, cuando y como. Puede haber varias activas: una por cliente o campana.</p>
           </div>
           <div class="page-actions"><button class="btn primary" type="button" id="pol-new">Nueva politica</button></div>
         </header>
         <div class="vtabs" data-tabs="politicas"></div>
 
         <div data-panel="politicas/lista">
-          <div class="info"><b class="t">Una sola activa</b><p>Solo puede haber una politica activa: prender el interruptor de una apaga la que estaba. Los SMS con link que no coinciden con la activa usan la regla <b>Por defecto</b> (al final). <b>Sin ninguna activa el sistema queda en espera</b>: no se piden SMS a Alaris ni se visita ningun link.</p>
-            <p>Activar otra (o editar las reglas de la activa) mientras corre se aplica sobre <b>todo el contenido de hoy</b>: antes de confirmar se abre un aviso para elegir como contar los SMS que ya se clickearon. Apagar la activa no pregunta: el sistema queda en espera hasta que actives otra (no se saltea nada: al activarla retoma desde donde quedo).</p></div>
+          <div class="info"><b class="t">Varias activas</b><p>Cada interruptor prende o apaga solo esa politica: podes tener una activa por cliente o campana (filtrando por cliente, sender o dominio), cada una con su porcentaje, topes y horario. Cada SMS va a la <b>primera activa que lo toma</b>, en el orden de esta lista. Los que no toma ninguna usan la regla <b>Por defecto</b> (al final). <b>Sin ninguna activa el sistema queda en espera</b>: no se piden SMS a Alaris ni se visita ningun link.</p>
+            <p>Activar una (o editar las reglas de una activa) mientras corre se aplica sobre <b>todo el contenido de hoy</b> de esa politica y de las que ganan o pierden SMS: antes de confirmar se abre un aviso para elegir como contar los SMS que ya se clickearon. Apagar no pregunta. Con una de <b>semana de referencia</b> activa no se pueden activar otras de <b>dia vencido</b> ni <b>semana anterior</b>: necesitan todos los SMS guardados.</p></div>
           <div class="stack" id="pol-list"></div>
           <div class="card" style="margin-top:12px">
             <h2>Cambios recientes</h2>
-            <p class="desc">Cada cambio de la politica activa retoma el contenido del dia en segundo plano. Aca se ve si ya se aplico y que hizo.</p>
+            <p class="desc">Cada cambio en las politicas activas retoma el contenido del dia en segundo plano. Aca se ve si ya se aplico y que hizo.</p>
             <div class="tbl-wrap" id="pol-changes"></div>
           </div>
         </div>
 
         <div data-panel="politicas/editor" hidden>
           <div class="form-row" style="margin:0 0 12px"><button class="btn" type="button" id="pol-back">← Volver a la lista</button></div>
-          <div class="info"><b class="t">Editor</b><p>Completa solo lo que necesites: los campos vacios significan "todos" (en la coincidencia) o "el valor global" (en la visita). Antes de guardar, usa <b>Vista previa</b> para ver cuantos SMS de las ultimas horas tomaria y cuantos visitaria <b>si fuera la politica activa</b> (este prendida o no).</p></div>
+          <div class="info"><b class="t">Editor</b><p>Completa solo lo que necesites: los campos vacios significan "todos" (en la coincidencia) o "el valor global" (en la visita). Antes de guardar, usa <b>Vista previa</b> para ver cuantos SMS de las ultimas horas tomaria y cuantos visitaria <b>activa, junto con las demas activas</b> y en su lugar del orden (este prendida o no): lo que toma antes otra de mayor prioridad no le llega.</p></div>
           <div class="card" id="pol-editor"></div>
         </div>
 
@@ -535,7 +539,7 @@
             </div>
             <div class="info"><b class="t">Cuando y cuanto</b><p><b>Horario</b>: dias y franjas en hora de Alaris; un SMS aprobado fuera de horario espera al inicio de la proxima franja (tambien sus reintentos). Se suma al <a href="#configuracion/horario">horario global de visitas</a>. <b>Topes</b>: maximo de SMS aprobados por hora y por dia; el excedente queda salteado con motivo "tope politica".</p></div>
             <div class="info"><b class="t">Como visita</b><p>Permanencia en la pagina, timeout, intentos maximos y bloqueo de imagenes. Lo vacio usa la <a href="#configuracion/worker">configuracion global</a>. Mas permanencia = menos visitas por minuto.</p></div>
-            <div class="info warn"><b class="t">Importante</b><p>Hay una sola politica activa. Cambiarla (o editar las reglas de la activa) mientras corre retoma <b>todo el contenido de hoy</b>: los SMS de hoy se re-asignan a la regla nueva y se vuelven a elegir (en "dia vencido", manana al cerrar el dia). Lo que ya estaba en cola o clickeado se deja. Si la regla nueva vuelve a elegir un SMS ya clickeado, en el aviso del cambio elegis si <b>cuenta igual</b> (no se repite) o <b>cuenta como otro click</b> (se visita de nuevo). Cada visita a la que el sitio responde 200 suma 1 en "clicks realizados" del SMS (columna Clicks en Reportes → Registros); un error del sitio (404, 500...), un timeout o un DNS caido no cuentan.</p></div>
+            <div class="info warn"><b class="t">Importante</b><p>Activar una politica (o editar las reglas de una activa) mientras corre retoma <b>todo el contenido de hoy</b>: los SMS de hoy se re-asignan a las activas por orden y se vuelven a elegir (en "dia vencido", manana al cerrar el dia). Lo que ya estaba en cola o clickeado se deja. Si la regla nueva vuelve a elegir un SMS ya clickeado, en el aviso del cambio elegis si <b>cuenta igual</b> (no se repite) o <b>cuenta como otro click</b> (se visita de nuevo). Cada visita a la que el sitio responde 200 suma 1 en "clicks realizados" del SMS (columna Clicks en Reportes → Registros); un error del sitio (404, 500...), un timeout o un DNS caido no cuentan.</p></div>
           </div>
         </div>
       </section>
@@ -760,9 +764,16 @@
     </div>
   </main>
 </div>
-<!-- Aviso de cambio de la politica activa (lo usan Politicas y el Panel) -->
+<!-- Modal generico: bloqueos y confirmaciones (CM.modal en common.js) -->
+  <dialog id="cm-modal" aria-labelledby="cm-modal-title">
+    <h2 id="cm-modal-title"></h2>
+    <div id="cm-modal-box" class="info"></div>
+    <div class="actions" id="cm-modal-actions"></div>
+  </dialog>
+
+<!-- Aviso de cambio en una politica activa (lo usan Politicas y el Panel) -->
   <dialog id="pol-change-dialog" aria-labelledby="pol-change-title">
-    <h2 id="pol-change-title">Cambiar la politica activa</h2>
+    <h2 id="pol-change-title">Cambiar una politica activa</h2>
     <p id="pol-change-what" style="margin:0 0 10px"></p>
     <div class="info"><b class="t">Se toma todo el contenido de hoy</b>
       <p>La regla nueva se aplica sobre todos los SMS de hoy (desde las 00:00, hora de Alaris), no solo sobre los que lleguen. Los clicks ya hechos se mantienen.</p>

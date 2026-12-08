@@ -1,5 +1,6 @@
 import type { RowDataPacket } from "mysql2";
 import { pool } from "../db/pool";
+import { parseJsonColumn } from "../db/auditRepo";
 import { config } from "../config";
 import { errorMessage, log } from "../logger";
 import { factsOf, matchPolicy, policyRejects } from "./match";
@@ -8,11 +9,11 @@ import { HELD } from "./select";
 import { quotaFor, reselect, selectionChunks, type Group, type SelectResult } from "./windowSelect";
 
 /**
- * Aplica un cambio de la politica activa sobre TODO el contenido del dia en
- * curso (desde period_start), tomado de sms_content:
+ * Aplica un cambio en las politicas activas sobre TODO el contenido del dia
+ * en curso (desde period_start), tomado de sms_content:
  *
- * 1. Re-asigna cada SMS con link a la politica activa ahora (o a "por
- *    defecto" si no coincide). Los que no se habian elegido (salteados por
+ * 1. Re-asigna cada SMS con link a la primera activa que coincide ahora (o a
+ *    "por defecto" si no coincide ninguna). Los que no se habian elegido (salteados por
  *    muestra o tope, o en_seleccion) vuelven a en_seleccion; lo que ya esta
  *    en cola o clickeado conserva su estado.
  * 2. Vuelve a elegir ventana por ventana lo que ya llego (base ventana /
@@ -20,6 +21,11 @@ import { quotaFor, reselect, selectionChunks, type Group, type SelectResult } fr
  *    elige entero cuando cierra (sweepClosedDays), contando lo ya hecho.
  *    Si se elige un SMS ya clickeado, repeat_mode decide si cuenta o se
  *    vuelve a visitar.
+ *
+ * Solo se re-eligen las politicas afectadas: las del cambio y las que
+ * ganaron o perdieron SMS al re-asignar. Con varios clientes activos, tocar
+ * uno no vuelve a sortear a los demas (con estrategia aleatoria elegiria
+ * otros y sumaria de mas).
  *
  * Corre con el lock de ingesta (ninguna ventana se ingesta a la vez).
  * Idempotente: si se corta, se vuelve a correr entero.
@@ -31,14 +37,19 @@ interface ChangeRow {
   id: number;
   period_start: Date;
   repeat_mode: RepeatMode;
+  from_policy_id: number | null;
+  to_policy_id: number | null;
+  affected: unknown;
 }
 
 export interface RetakeResult extends SelectResult {
   reassigned: number;
 }
 
-async function reassign(periodStart: Date): Promise<number> {
+/** Re-asigna el dia. `touched` = politicas que ganaron o perdieron SMS. */
+async function reassign(periodStart: Date): Promise<{ total: number; touched: Set<number | null> }> {
   const active = policiesCache.active();
+  const touched = new Set<number | null>();
   let lastDate = periodStart;
   let lastId = 0;
   let total = 0;
@@ -63,6 +74,11 @@ async function reassign(periodStart: Date): Promise<number> {
       if (!facts.link) continue;
       const policy = matchPolicy(active, facts);
       const policyId = policy?.id ?? null;
+      const before = r.policy_id === null ? null : Number(r.policy_id);
+      if (before !== policyId) {
+        touched.add(before);
+        touched.add(policyId);
+      }
       const reason = r.status !== "skipped" ? "" : policy && policyRejects(policy, facts) ? "politica" : HELD;
       const key = `${policyId ?? ""}|${reason}`;
       if (!groups.has(key)) groups.set(key, []);
@@ -85,7 +101,7 @@ async function reassign(periodStart: Date): Promise<number> {
     lastDate = new Date(last.edr_date);
     lastId = Number(last.id);
   }
-  return total;
+  return { total, touched };
 }
 
 async function candidateGroups(range: { start: Date; end: Date }): Promise<Group[]> {
@@ -101,17 +117,24 @@ async function candidateGroups(range: { start: Date; end: Date }): Promise<Group
   });
 }
 
-export async function retakeDay(periodStart: Date, repeat: RepeatMode, now: Date): Promise<RetakeResult> {
+/**
+ * `changed` = politicas del cambio (activadas, apagadas, editadas). Sin
+ * `changed` se re-elige todo el dia.
+ */
+export async function retakeDay(periodStart: Date, repeat: RepeatMode, now: Date, changed?: Set<number | null>): Promise<RetakeResult> {
   await policiesCache.refresh();
-  // Sin politica activa el sistema queda en espera: no se re-asigna ni se
-  // elige nada (lo que ya estaba en cola se queda ahi sin visitarse).
-  if (policiesCache.active().length === 0) return { reassigned: 0, approved: 0, skipped: 0, counted: 0, requeued: 0 };
-  const result: RetakeResult = { reassigned: await reassign(periodStart), approved: 0, skipped: 0, counted: 0, requeued: 0 };
+  // Sin politica activa (o con activas invalidas) el sistema queda en
+  // espera: no se re-asigna ni se elige nada (lo que ya estaba en cola se queda ahi sin visitarse).
+  if (!policiesCache.ready()) return { reassigned: 0, approved: 0, skipped: 0, counted: 0, requeued: 0 };
+  const moved = await reassign(periodStart);
+  const result: RetakeResult = { reassigned: moved.total, approved: 0, skipped: 0, counted: 0, requeued: 0 };
+  const affected = changed ? new Set([...changed, ...moved.touched]) : null;
 
   const chunks = selectionChunks({ start: periodStart, end: now }, config.scheduler.windowMinutes, config.edr.timezoneOffsetMinutes);
   for (const chunk of chunks) {
     // El ultimo pedazo es la ventana abierta: llega a "ahora" inclusive.
     for (const group of await candidateGroups({ start: chunk.start, end: new Date(chunk.end.getTime() + (chunk.inclusive ? 1000 : 0)) })) {
+      if (affected && !affected.has(group.policyId)) continue;
       const sel = group.policy?.rules.selection;
       if (sel?.action === "visitar" && sel.base === "dia_vencido") continue;
       const quota = await quotaFor(group, chunk, now);
@@ -132,7 +155,8 @@ export async function retakeDay(periodStart: Date, repeat: RepeatMode, now: Date
  */
 export async function runPendingChanges(now: Date): Promise<RetakeResult | null> {
   const [rows] = await pool.query<RowDataPacket[]>(
-    "SELECT id, period_start, repeat_mode FROM policy_changes WHERE status IN ('pendiente', 'aplicando') ORDER BY id"
+    `SELECT id, period_start, repeat_mode, from_policy_id, to_policy_id, affected
+       FROM policy_changes WHERE status IN ('pendiente', 'aplicando') ORDER BY id`
   );
   if (rows.length === 0) return null;
   const changes = rows as unknown as ChangeRow[];
@@ -142,7 +166,7 @@ export async function runPendingChanges(now: Date): Promise<RetakeResult | null>
 
   await pool.query("UPDATE policy_changes SET status = 'aplicando' WHERE id = ?", [latest.id]);
   try {
-    const result = await retakeDay(new Date(latest.period_start), latest.repeat_mode, now);
+    const result = await retakeDay(new Date(latest.period_start), latest.repeat_mode, now, changedPolicies(changes));
     await pool.query("UPDATE policy_changes SET status = 'aplicado', applied_at = ?, result = ?, error = NULL WHERE id = ?", [
       now,
       JSON.stringify(result),
@@ -158,4 +182,16 @@ export async function runPendingChanges(now: Date): Promise<RetakeResult | null>
     log.error("politicas: no se pudo aplicar el cambio", { changeId: latest.id, error: errorMessage(err) });
     throw err;
   }
+}
+
+/** Politicas que tocan los cambios (los reemplazados tambien: se aplican juntos). */
+function changedPolicies(changes: ChangeRow[]): Set<number | null> {
+  const out = new Set<number | null>();
+  for (const c of changes) {
+    if (c.from_policy_id !== null) out.add(Number(c.from_policy_id));
+    if (c.to_policy_id !== null) out.add(Number(c.to_policy_id));
+    const extra = parseJsonColumn(c.affected);
+    if (Array.isArray(extra)) for (const id of extra) out.add(Number(id));
+  }
+  return out;
 }

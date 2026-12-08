@@ -5,6 +5,7 @@ import { errorMessage, log } from "../logger";
 import { config } from "../config";
 import { periodStarts } from "./schedule";
 import { policyInputSchema, rulesSchema, type Policy, type PolicyInput } from "./schema";
+import { activeSetError, assertActiveSet } from "./activeSet";
 
 function mapPolicy(r: RowDataPacket): Policy | null {
   const rules = rulesSchema.safeParse(parseJsonColumn(r.rules));
@@ -50,7 +51,7 @@ const snapshot = (p: { name: string; enabled: boolean; rules: unknown; priority?
   rules: p.rules,
 });
 
-// ---------- Una sola activa y cambios en tiempo de ejecucion ----------
+// ---------- Varias activas y cambios en tiempo de ejecucion ----------
 
 /**
  * Que hacer si, al retomar el contenido del dia, la politica nueva vuelve a
@@ -62,11 +63,32 @@ export type RepeatMode = (typeof REPEAT_MODES)[number];
 
 const sameRules = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-async function activeLocked(conn: DbConnection): Promise<Policy | null> {
+/** Activas, bloqueadas (por prioridad). */
+async function activeLocked(conn: DbConnection): Promise<Policy[]> {
   const [rows] = await conn.query<RowDataPacket[]>(
     "SELECT id, name, enabled, priority, rules, created_at, updated_at, updated_by FROM policies WHERE enabled = 1 ORDER BY priority, id FOR UPDATE"
   );
-  return rows.length ? mapPolicy(rows[0]) : null;
+  return rows.map(mapPolicy).filter((p): p is Policy => p !== null);
+}
+
+/**
+ * Valida el conjunto de activas que quedaria: `without` sale, `with` entra
+ * (o reemplaza a la de su mismo id). Tira ActivePolicyConflictError.
+ */
+/**
+ * Valida las activas como quedarian con `with` prendida (en su lugar del
+ * orden: `priority`, Infinity = al final) o con el orden `order` (ids).
+ */
+async function checkActiveSet(
+  conn: DbConnection,
+  change: { with?: { id: number; name: string; rules: Policy["rules"]; priority: number }; order?: number[] }
+): Promise<void> {
+  const current = await activeLocked(conn);
+  const next: { id: number; name: string; rules: Policy["rules"]; priority: number }[] = current.filter((p) => p.id !== change.with?.id);
+  if (change.with) next.push(change.with);
+  const rank = change.order ? new Map(change.order.map((id, i) => [id, i])) : null;
+  next.sort((a, b) => (rank ? (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0) : a.priority - b.priority || a.id - b.id));
+  assertActiveSet(next);
 }
 
 /** Apaga todas menos `keepId` (auditado). */
@@ -86,9 +108,12 @@ async function deactivateOthers(conn: DbConnection, keepId: number | null, actor
 }
 
 /**
- * Registra un cambio de la politica activa: se aplica (retake.ts) sobre el
- * contenido del dia en curso, desde las 00:00 en hora de Alaris. Un cambio
- * pendiente anterior queda reemplazado: solo importa el ultimo.
+ * Registra un cambio en las activas: se aplica (retake.ts) sobre el contenido
+ * del dia en curso, desde las 00:00 en hora de Alaris. from = como estaba la
+ * politica (null si se activa), to = como queda (null si se apaga o borra).
+ * Un cambio pendiente anterior queda reemplazado y sus politicas pasan a
+ * `affected` del nuevo: el retome re-elige el dia de todas de una vez.
+ * `also` = otras politicas que toca este cambio (las que apaga setActivePolicy).
  */
 async function recordChange(
   conn: DbConnection,
@@ -96,15 +121,26 @@ async function recordChange(
   to: { id: number; name: string } | null,
   repeat: RepeatMode,
   actor: Actor,
-  now: Date
+  now: Date,
+  also: number[] = []
 ): Promise<number> {
+  const [pending] = await conn.query<RowDataPacket[]>(
+    "SELECT from_policy_id, to_policy_id, affected FROM policy_changes WHERE status = 'pendiente' FOR UPDATE"
+  );
+  const affected = new Set<number>(also);
+  for (const c of pending) {
+    if (c.from_policy_id !== null) affected.add(Number(c.from_policy_id));
+    if (c.to_policy_id !== null) affected.add(Number(c.to_policy_id));
+    const extra = parseJsonColumn(c.affected);
+    if (Array.isArray(extra)) for (const id of extra) affected.add(Number(id));
+  }
   await conn.query("UPDATE policy_changes SET status = 'reemplazado' WHERE status = 'pendiente'");
   const [result] = await conn.query<ResultSetHeader>(
     `INSERT INTO policy_changes
-       (created_at, actor, from_policy_id, to_policy_id, from_name, to_name, repeat_mode, period_start, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pendiente')`,
+       (created_at, actor, from_policy_id, to_policy_id, from_name, to_name, repeat_mode, period_start, status, affected)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pendiente', ?)`,
     [now, actor.name, from?.id ?? null, to?.id ?? null, from?.name ?? null, to?.name ?? null, repeat,
-      periodStarts(now, config.edr.timezoneOffsetMinutes).day]
+      periodStarts(now, config.edr.timezoneOffsetMinutes).day, affected.size ? JSON.stringify([...affected]) : null]
   );
   await insertAudit(
     [{ entity: "policy", action: "change", ref: `${from?.name ?? "por defecto"} -> ${to?.name ?? "por defecto"}`, newValue: { repeat } }],
@@ -121,10 +157,10 @@ export interface SaveResult {
   changeId: number | null;
 }
 
-/** Las nuevas van al final. Si se crea activa, apaga a la que estaba. */
+/** Las nuevas van al final (menor prioridad). Creada activa, se suma a las activas. */
 export async function createPolicy(input: PolicyInput, actor: Actor, now = new Date(), repeat: RepeatMode = "igual"): Promise<SaveResult> {
   const out = await withTransaction(async (conn) => {
-    const previous = input.enabled ? await activeLocked(conn) : null;
+    if (input.enabled) await checkActiveSet(conn, { with: { id: 0, name: input.name, rules: input.rules, priority: Infinity } });
     const [max] = await conn.query<RowDataPacket[]>("SELECT COALESCE(MAX(priority), 0) AS p FROM policies FOR UPDATE");
     const [result] = await conn.query<ResultSetHeader>(
       `INSERT INTO policies (name, enabled, priority, rules, created_at, updated_at, updated_by)
@@ -139,10 +175,7 @@ export async function createPolicy(input: PolicyInput, actor: Actor, now = new D
       conn
     );
     let changeId: number | null = null;
-    if (input.enabled) {
-      await deactivateOthers(conn, id, actor, now);
-      changeId = await recordChange(conn, previous, { id, name: input.name }, repeat, actor, now);
-    }
+    if (input.enabled) changeId = await recordChange(conn, null, { id, name: input.name }, repeat, actor, now);
     return { id, changeId };
   });
   await policiesCache.refresh();
@@ -151,12 +184,12 @@ export async function createPolicy(input: PolicyInput, actor: Actor, now = new D
 
 /**
  * Editar. Es un cambio en ejecucion si se activa, se desactiva o se cambian
- * las reglas de la activa.
+ * las reglas de una activa.
  */
 export async function updatePolicy(id: number, input: PolicyInput, actor: Actor, now = new Date(), repeat: RepeatMode = "igual"): Promise<SaveResult> {
   const out = await withTransaction(async (conn) => {
-    const previous = await activeLocked(conn);
     const old = await lockedPolicy(conn, id);
+    if (input.enabled) await checkActiveSet(conn, { with: { id, name: input.name, rules: input.rules, priority: old.priority } });
     await conn.query(
       "UPDATE policies SET name = ?, enabled = ?, rules = ?, updated_at = ?, updated_by = ? WHERE id = ?",
       [input.name, input.enabled, JSON.stringify(input.rules), now, actor.name, id]
@@ -169,9 +202,8 @@ export async function updatePolicy(id: number, input: PolicyInput, actor: Actor,
     );
     let changeId: number | null = null;
     if (input.enabled) {
-      await deactivateOthers(conn, id, actor, now);
       if (!old.enabled || !sameRules(old.rules, input.rules)) {
-        changeId = await recordChange(conn, previous, { id, name: input.name }, repeat, actor, now);
+        changeId = await recordChange(conn, old.enabled ? old : null, { id, name: input.name }, repeat, actor, now);
       }
     } else if (old.enabled) {
       changeId = await recordChange(conn, old, null, repeat, actor, now);
@@ -182,14 +214,40 @@ export async function updatePolicy(id: number, input: PolicyInput, actor: Actor,
   return out;
 }
 
-/** Deja activa solo `id` (o ninguna: regla por defecto). */
+/** Prende o apaga una politica, sin tocar las demas activas. */
+export async function setPolicyEnabled(id: number, enabled: boolean, actor: Actor, now = new Date(), repeat: RepeatMode = "igual"): Promise<SaveResult> {
+  const out = await withTransaction(async (conn) => {
+    const target = await lockedPolicy(conn, id);
+    if (target.enabled === enabled) return { id, changeId: null };
+    if (enabled) await checkActiveSet(conn, { with: target });
+    await conn.query("UPDATE policies SET enabled = ?, updated_at = ?, updated_by = ? WHERE id = ?", [enabled, now, actor.name, id]);
+    await insertAudit(
+      [{ entity: "policy", action: enabled ? "activate" : "deactivate", ref: `${id}: ${target.name}`, oldValue: { enabled: !enabled }, newValue: { enabled } }],
+      actor,
+      now,
+      conn
+    );
+    const changeId = enabled
+      ? await recordChange(conn, null, target, repeat, actor, now)
+      : await recordChange(conn, target, null, repeat, actor, now);
+    return { id, changeId };
+  });
+  await policiesCache.refresh();
+  return out;
+}
+
+/**
+ * Deja activa solo `id` (o ninguna: en espera). Atajo de la API anterior; la
+ * web prende y apaga de a una (setPolicyEnabled).
+ */
 export async function setActivePolicy(id: number | null, actor: Actor, now = new Date(), repeat: RepeatMode = "igual"): Promise<SaveResult> {
   const out = await withTransaction(async (conn) => {
-    const previous = await activeLocked(conn);
+    const active = await activeLocked(conn);
+    const previous = active[0] ?? null;
     const target = id === null ? null : await lockedPolicy(conn, id);
-    if ((previous?.id ?? null) === (target?.id ?? null)) return { id: id ?? 0, changeId: null };
+    if (active.length === (target ? 1 : 0) && (previous?.id ?? null) === (target?.id ?? null)) return { id: id ?? 0, changeId: null };
     await deactivateOthers(conn, target?.id ?? null, actor, now);
-    if (target) {
+    if (target && !target.enabled) {
       await conn.query("UPDATE policies SET enabled = 1, updated_at = ?, updated_by = ? WHERE id = ?", [now, actor.name, target.id]);
       await insertAudit(
         [{ entity: "policy", action: "activate", ref: `${target.id}: ${target.name}`, oldValue: { enabled: false }, newValue: { enabled: true } }],
@@ -198,7 +256,8 @@ export async function setActivePolicy(id: number | null, actor: Actor, now = new
         conn
       );
     }
-    const changeId = await recordChange(conn, previous, target, repeat, actor, now);
+    // Las que se apagaron y la que queda: el retome re-elige el dia de todas.
+    const changeId = await recordChange(conn, previous?.id === target?.id ? null : previous, target, repeat, actor, now, active.map((p) => p.id));
     return { id: id ?? 0, changeId };
   });
   await policiesCache.refresh();
@@ -222,23 +281,6 @@ export async function deletePolicy(id: number, actor: Actor, now = new Date(), r
   return out;
 }
 
-/**
- * Datos de versiones anteriores pueden tener varias activas: queda solo la
- * primera por prioridad (sin retomar nada: es como estaba decidiendo).
- */
-export async function ensureSingleActive(now = new Date()): Promise<number> {
-  const turnedOff = await withTransaction(async (conn) => {
-    const first = await activeLocked(conn);
-    if (!first) return 0;
-    const [rows] = await conn.query<RowDataPacket[]>("SELECT COUNT(*) AS n FROM policies WHERE enabled = 1 AND id <> ?", [first.id]);
-    const n = Number(rows[0].n);
-    if (n > 0) await deactivateOthers(conn, first.id, { name: "sistema", ip: null }, now);
-    return n;
-  });
-  if (turnedOff > 0) log.warn("politicas: habia mas de una activa, quedo solo la primera", { turnedOff });
-  return turnedOff;
-}
-
 export interface PolicyChange {
   id: number;
   createdAt: Date;
@@ -253,6 +295,8 @@ export interface PolicyChange {
   appliedAt: Date | null;
   result: unknown;
   error: string | null;
+  // Otras politicas que toca (cambios reemplazados, orden de las activas).
+  affected: number[];
 }
 
 export async function listChanges(limit = 10): Promise<PolicyChange[]> {
@@ -271,6 +315,7 @@ export async function listChanges(limit = 10): Promise<PolicyChange[]> {
     appliedAt: r.applied_at,
     result: parseJsonColumn(r.result),
     error: r.error,
+    affected: (parseJsonColumn(r.affected) as number[] | null) ?? [],
   }));
 }
 
@@ -285,14 +330,19 @@ export async function repeatModeFor(policyId: number | null, at: Date): Promise<
   return rows.length ? rows[0].repeat_mode : "igual";
 }
 
-/** `ids` en el orden nuevo (primero = mayor prioridad). Tienen que estar todas. */
-export async function reorderPolicies(ids: number[], actor: Actor, now = new Date()): Promise<void> {
-  await withTransaction(async (conn) => {
+/**
+ * `ids` en el orden nuevo (primero = mayor prioridad). Tienen que estar todas.
+ * Si cambia el orden entre las activas es un cambio en ejecucion: un SMS que
+ * toman dos activas pasa a la que quedo primero (se re-asigna el dia).
+ */
+export async function reorderPolicies(ids: number[], actor: Actor, now = new Date()): Promise<SaveResult> {
+  const out = await withTransaction(async (conn) => {
     const current = await listPolicies(conn);
     const known = new Set(current.map((p) => p.id));
     if (ids.length !== known.size || !ids.every((id) => known.has(id)) || new Set(ids).size !== ids.length) {
       throw new PolicyNotFoundError("El orden tiene que incluir todas las politicas una sola vez");
     }
+    await checkActiveSet(conn, { order: ids });
     for (const [i, id] of ids.entries()) {
       await conn.query("UPDATE policies SET priority = ? WHERE id = ?", [i + 1, id]);
     }
@@ -302,8 +352,15 @@ export async function reorderPolicies(ids: number[], actor: Actor, now = new Dat
       now,
       conn
     );
+    const activeBefore = current.filter((p) => p.enabled).map((p) => p.id);
+    const enabled = new Set(activeBefore);
+    const activeAfter = ids.filter((id) => enabled.has(id));
+    const changeId =
+      activeBefore.join(",") !== activeAfter.join(",") ? await recordChange(conn, null, null, "igual", actor, now, activeBefore) : null;
+    return { id: 0, changeId };
   });
   await policiesCache.refresh();
+  return out;
 }
 
 // ---------- Politicas de fabrica ----------
@@ -415,6 +472,20 @@ class PoliciesCache {
   /** Activas, por prioridad. */
   active(): Policy[] {
     return this.all.filter((p) => p.enabled);
+  }
+
+  /**
+   * Por que las activas no se pueden usar (combinacion invalida, una tapada),
+   * o null. La web no deja guardarlas asi; si igual aparecen (editadas a mano
+   * en la base) todo queda en espera, igual que sin ninguna activa.
+   */
+  problem(): string | null {
+    return activeSetError(this.active());
+  }
+
+  /** Hay activas y se pueden usar: la ingesta y el worker corren. */
+  ready(): boolean {
+    return this.active().length > 0 && this.problem() === null;
   }
 
   list(): Policy[] {

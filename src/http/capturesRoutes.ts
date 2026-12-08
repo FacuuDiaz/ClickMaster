@@ -69,7 +69,7 @@ capturesRouter.post("/admin/captures", async (req, res) => {
   if (capturing) return void res.status(409).json({ error: "Ya hay un pedido de captura en curso" });
   // En espera (sin politica activa) no se le pide nada a Alaris.
   await policiesCache.refresh();
-  if (policiesCache.active().length === 0) return void res.status(409).json({ error: new NoActivePolicyError().message, waiting: true });
+  if (!policiesCache.ready()) return void res.status(409).json({ error: new NoActivePolicyError().message, waiting: true });
   capturing = true;
   const actor = actorFrom(req);
   try {

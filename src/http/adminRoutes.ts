@@ -194,9 +194,11 @@ export function createAdminRouter(deps: AdminDeps = {}): Router {
       worker: { enabled: config.worker.enabled, ...processingWorker.status() },
       clicks: { current, queued: listQueuedClickJobs().length },
       // Sin politica activa todo queda en espera (no se ingesta ni se visita).
+      // Puede haber varias (una por cliente); `active` = la de mayor prioridad.
       policy: (() => {
-        const active = policiesCache.active()[0];
-        return { active: active ? { id: active.id, name: active.name } : null };
+        const actives = policiesCache.active().map((p) => ({ id: p.id, name: p.name }));
+        // problem: activas mal configuradas (todo en espera hasta corregirlas).
+        return { active: actives[0] ?? null, actives, problem: policiesCache.problem() };
       })(),
       queue,
       lastRun: run,

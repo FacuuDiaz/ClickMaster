@@ -227,6 +227,8 @@ export async function listChecks(params: {
   from: Date;
   to: Date;
   group?: OutcomeGroup;
+  // Politica asignada al SMS (id o "ninguna" = por defecto).
+  policy?: number | "ninguna";
   filters?: ListFilters;
   cursor?: Cursor;
   limit: number;
@@ -250,6 +252,11 @@ export async function listChecks(params: {
     where.push("k.http_status BETWEEN ? AND ?");
     args.push(http[0], http[1]);
   }
+  if (params.policy === "ninguna") where.push("p.policy_id IS NULL");
+  else if (params.policy !== undefined) {
+    where.push("p.policy_id = ?");
+    args.push(params.policy);
+  }
   const content = contentWhere(f);
   where.push(...content.where);
   args.push(...content.args);
@@ -260,10 +267,14 @@ export async function listChecks(params: {
   // Con filtros de contenido se recorre el rango por fecha y se mira cada SMS
   // por PRIMARY KEY (STRAIGHT_JOIN: que MySQL no arranque por sms_content).
   const join = content.where.length > 0 ? "STRAIGHT_JOIN sms_content c ON c.id = k.sms_content_id" : "";
+  // La politica sale de sms_processing por PRIMARY KEY (es la asignada al SMS
+  // ahora: un retome la puede haber cambiado despues de la visita).
+  const policyJoin = `${params.policy !== undefined ? "STRAIGHT_JOIN" : "LEFT JOIN"} sms_processing p ON p.id = k.processing_id`;
   const [rows] = await reportsPool.query<RowDataPacket[]>(
     `SELECT k.id, k.processing_id, k.sms_content_id, k.attempt, k.outcome, k.http_status, k.response_time_ms,
-            k.link, k.final_url, k.redirects, k.checked_at, k.error_message
+            k.link, k.final_url, k.redirects, k.checked_at, k.error_message, p.policy_id
        FROM sms_link_checks k FORCE INDEX (idx_checked_at)
+       ${policyJoin}
        ${join}
       WHERE ${where.join(" AND ")}
       ORDER BY k.checked_at DESC, k.id DESC
@@ -283,6 +294,7 @@ export async function listChecks(params: {
     redirects: r.redirects,
     checkedAt: r.checked_at,
     error: r.error_message,
+    policyId: r.policy_id === null || r.policy_id === undefined ? null : Number(r.policy_id),
   }));
   const last = rows[params.limit - 1];
   return {

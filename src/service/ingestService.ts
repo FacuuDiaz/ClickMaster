@@ -105,7 +105,7 @@ export async function ingestWindow(
       await ingestRange(spans[i], { ...rc, dropFromMs: last ? null : spans[i].end.getTime() });
     }
     // Antes de elegir: la proporcion con link de las cuotas sale de aca.
-    await saveMinuteCounts(minutes, policies[0]?.id ?? null, now());
+    await saveMinuteCounts(minutes, policies.map((p) => p.id), now());
     if (discard) {
       const selected = await selectBuffered(query, policies, runId, now(), ctx);
       await clearBuffer();
@@ -187,10 +187,13 @@ interface RangeContext {
   dropFromMs: number | null;
 }
 
-/** La politica activa (una sola) es semana_referencia y visita. */
+/**
+ * Alguna politica activa es semana_referencia y visita: se guardan solo los
+ * elegidos. Las demas activas tienen que poder elegir sin los no guardados
+ * (policies/activeSet.ts lo valida al activarlas).
+ */
 export function discardMode(policies: Policy[]): boolean {
-  const sel = policies[0]?.rules.selection;
-  return Boolean(sel && sel.action === "visitar" && sel.base === "semana_referencia");
+  return policies.some((p) => p.rules.selection.action === "visitar" && p.rules.selection.base === "semana_referencia");
 }
 
 const MAX_INVALID_CAPTURED = 2000;
@@ -362,7 +365,7 @@ async function processRecords(records: unknown[], rc: RangeContext): Promise<voi
       const facts = factsOf(r);
       const policy = facts.link ? matchPolicy(rc.policies, facts) : null;
       // Los que la politica no visita (dominio excluido) no cuentan en la proporcion de la cuota.
-      rc.minutes.add(new Date(r.edr_date), Boolean(facts.link), Boolean(policy && !policyRejects(policy, facts)));
+      rc.minutes.add(new Date(r.edr_date), Boolean(facts.link), policy && !policyRejects(policy, facts) ? policy.id : null);
     }
     if (rc.discard) {
       const result = await bufferBatch(valid, rc.policies, rc.runId, rc.now());
@@ -389,16 +392,20 @@ export interface TickResult {
   waiting?: boolean;
 }
 
-/** Sin politica activa no se ingesta: el sistema queda en espera. */
+/** Sin politica activa (o con activas que no se pueden usar) no se ingesta: el sistema queda en espera. */
 export class NoActivePolicyError extends Error {
-  constructor() {
-    super("No hay politica activa: el sistema esta en espera. Activa una en Politicas.");
+  constructor(problem: string | null = policiesCache.problem()) {
+    super(
+      problem
+        ? `Politicas activas mal configuradas: el sistema esta en espera. ${problem}.`
+        : "No hay politica activa: el sistema esta en espera. Activa una en Politicas."
+    );
   }
 }
 
 async function hasActivePolicy(): Promise<boolean> {
   await policiesCache.refresh();
-  return policiesCache.active().length > 0;
+  return policiesCache.ready();
 }
 
 /**
@@ -417,7 +424,9 @@ export async function runDueWindows(deps: IngestDeps = {}): Promise<TickResult |
     // Sin politica activa no se le pide nada a Alaris ni se elige nada. Las
     // ventanas no se saltean: al activar una, se retoma desde el cursor.
     if (!(await hasActivePolicy())) {
-      log.info("ingesta: en espera, no hay politica activa");
+      const problem = policiesCache.problem();
+      if (problem) log.warn("ingesta: en espera, politicas activas mal configuradas", { problem });
+      else log.info("ingesta: en espera, no hay politica activa");
       return { runs: [], caughtUp: true, waiting: true };
     }
     const result = await dueWindows(deps, now);

@@ -96,7 +96,7 @@ export function previousDayVolume(from: Date, to: Date, db: Db = pool, now?: Dat
 
 /**
  * Proporcion de SMS que la politica puede tomar entre todos los ingeridos en
- * [start, end): de los contadores por minuto; sin contadores (datos viejos),
+ * [start, end): de los contadores por minuto (los minutos en que estuvo activa); sin contadores (datos viejos),
  * de sms_processing (`candidates` = SMS de la politica en el rango).
  */
 export async function linkRatio(
@@ -108,7 +108,11 @@ export async function linkRatio(
   db: Db = pool
 ): Promise<number> {
   const c = await countsBetween(start, end, policyId, db);
-  if (c.minutes > 0) return c.total > 0 ? c.eligible / c.total : 0;
+  // Solo los minutos en que la politica estaba activa: con varios clientes
+  // activos, la parte de cada uno; uno activado a la tarde no hereda la manana.
+  if (c.coveredMinutes > 0) return c.coveredTotal > 0 ? c.eligible / c.coveredTotal : 0;
+  // Contadores sin datos de la politica (otra activa en esos minutos): todos los con link.
+  if (c.minutes > 0) return c.total > 0 ? c.withLink / c.total : 0;
   const [mine, all] = await Promise.all([candidates(), countAllSms(start, end, inclusive, db)]);
   return all > 0 ? mine / all : 0;
 }

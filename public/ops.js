@@ -25,8 +25,9 @@
   function renderStatus(data) {
     status = data;
     const sch = data.scheduler;
-    const waiting = !data.policy || !data.policy.active;
-    pill($("ops-sched-state"), sch.enabled && sch.running && !waiting, waiting ? "En espera: sin politica activa" : sch.enabled ? (sch.running ? "Activa" : "Activa (detenida)") : "Pausada");
+    const blocked = Boolean(data.policy && data.policy.problem);
+    const waiting = !data.policy || !data.policy.active || blocked;
+    pill($("ops-sched-state"), sch.enabled && sch.running && !waiting, blocked ? "Bloqueada: politicas mal configuradas" : waiting ? "En espera: sin politica activa" : sch.enabled ? (sch.running ? "Activa" : "Activa (detenida)") : "Pausada");
     const last = sch.lastTick;
     const run = data.lastRun;
     kv($("ops-sched"), [
@@ -44,7 +45,7 @@
     pill(
       $("ops-worker-state"),
       w.enabled && w.running && !w.paused,
-      !w.enabled ? "Pausado" : w.paused ? (clicking ? "En pausa por clicks manuales" : "En pausa") : !w.running ? "Detenido" : w.waiting === "sin_politica" ? "En espera: sin politica activa" : w.outsideHours ? "Fuera del horario de visitas" : "Activo"
+      !w.enabled ? "Pausado" : w.paused ? (clicking ? "En pausa por clicks manuales" : "En pausa") : !w.running ? "Detenido" : w.waiting === "politicas_invalidas" ? "Bloqueado: politicas mal configuradas" : w.waiting === "sin_politica" ? "En espera: sin politica activa" : w.outsideHours ? "Fuera del horario de visitas" : "Activo"
     );
     const t = w.totals || {};
     kv($("ops-worker"), [
@@ -66,6 +67,61 @@
         ]
       : [["Estado", "no se pudo leer la cola"]]);
     $("ops-updated").textContent = `Actualizado ${fmtDate(data.generatedAt)}`;
+  }
+
+  /** Tabla por politica: worker (en vivo) + avance de hoy (cumplimiento). */
+  function renderPolicies(st, cmp) {
+    const today = cmp && cmp.days && cmp.days[0] ? cmp.days[0].policies : [];
+    const names = new Map((st.policy && st.policy.actives ? st.policy.actives : []).map((p) => [p.id, p.name]));
+    const rows = new Map();
+    const row = (policyId) => {
+      const key = String(policyId);
+      if (!rows.has(key)) rows.set(key, { policyId, name: null, active: names.has(policyId), w: null, c: null });
+      return rows.get(key);
+    };
+    for (const [id, name] of names) row(id).name = name;
+    for (const w of st.worker.byPolicy || []) row(w.policyId).w = w;
+    for (const c of today) {
+      const r = row(c.policyId);
+      r.c = c;
+      r.name = r.name || c.name;
+    }
+    const list = [...rows.values()].sort((a, b) => Number(b.active) - Number(a.active) || Number(a.policyId === null) - Number(b.policyId === null));
+    const label = (r) => r.name || (r.policyId === null ? "Por defecto" : `#${r.policyId}`);
+    const STATE = { en_curso: "en curso", esperando_cierre: "se elige al cerrar el dia", cerrado: "cerrado" };
+    table(
+      $("ops-policies"),
+      [
+        { label: "Politica", render: (r) => (r.active ? `● ${label(r)}` : label(r)) },
+        { label: "Visitando", num: true, render: (r) => (r.w ? r.w.current : 0) },
+        { label: "Ultima hora", num: true, render: (r) => (r.w ? `${fmtNum(r.w.lastHour)} (${fmtNum(r.w.lastHour200)} con 200)` : "0") },
+        { label: "Clicks hoy / objetivo", num: true, render: (r) => (r.c ? `${fmtNum(r.c.stats.clickedSms)} / ${fmtNum(r.c.target)}${r.c.compliance === null ? "" : ` (${Math.round(r.c.compliance * 100)} %)`}` : "—") },
+        { label: "En cola", num: true, render: (r) => (r.c ? fmtNum(r.c.stats.queued) : "—") },
+        { label: "Estado", cls: "text", render: (r) => projectionText(r.c) || (r.c ? STATE[r.c.state] || r.c.state : "") },
+      ],
+      list,
+      "Sin politicas activas ni visitas hoy"
+    );
+    const policyName = (id) => (id === null ? "Por defecto" : names.get(id) || `#${id}`);
+    table(
+      $("ops-current"),
+      [
+        { label: "Politica", render: (v) => policyName(v.policyId) },
+        { label: "Sitio", render: (v) => v.domain || "—" },
+        { label: "Hace", num: true, render: (v) => `${Math.max(0, Math.round((Date.now() - new Date(v.startedAt).getTime()) / 1000))} s` },
+        { label: "SMS", num: true, render: (v) => v.jobId },
+      ],
+      st.worker.current || [],
+      "El worker no esta visitando nada en este momento"
+    );
+  }
+
+  /** "llega: faltan 2,1 h de 6 h" / "no llega: ..." para las que tienen cola. */
+  function projectionText(c) {
+    const p = c && c.projection;
+    if (!p) return "";
+    if (p.hoursNeeded === null) return `${fmtNum(p.backlog)} en cola y el worker no visito nada en la ultima hora`;
+    return `${p.onTrack ? "llega" : "no llega"}: la cola necesita ${p.hoursNeeded} h y quedan ${p.hoursLeft} h de visita`;
   }
 
   function renderClicks(data) {
@@ -115,9 +171,15 @@
     clearTimeout(timer);
     let fast = false;
     try {
-      const [st, clicks] = await Promise.all([api("/admin/status"), api("/clicks")]);
+      const [st, clicks, cmp] = await Promise.all([
+        api("/admin/status"),
+        api("/clicks"),
+        // Avance de hoy por politica (cacheado en el servidor; si falla, la tabla sale sin esas columnas).
+        api("/dashboard/compliance", { params: { days: 1 } }).catch(() => null),
+      ]);
       renderStatus(st);
       renderClicks(clicks);
+      renderPolicies(st, cmp);
       fast = Boolean(clicks.current) || clicks.queued.length > 0;
     } catch (err) {
       if (!err.auth) showBanner(errorText(err), { error: true });

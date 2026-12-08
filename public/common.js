@@ -367,6 +367,13 @@
       const pill = (ok, text) => el("span", { class: `pill ${ok ? "ok" : "bad"}` }, text);
       const worker = s.worker;
       const clicking = Boolean(s.clicks.current) || s.clicks.queued > 0;
+      if (s.policy && s.policy.problem) {
+        box.replaceChildren(
+          el("span", { class: "pill bad" }, "Bloqueado: politicas mal configuradas"),
+          el("span", null, s.queue ? `Cola: ${fmtNum(s.queue.pending + s.queue.retry)} pendientes` : "")
+        );
+        return;
+      }
       if (!s.policy || !s.policy.active) {
         // Sin politica activa no corre nada: un solo aviso claro.
         box.replaceChildren(
@@ -375,8 +382,9 @@
         );
         return;
       }
+      const actives = s.policy.actives || [s.policy.active];
       box.replaceChildren(
-        el("span", null, `Politica: ${s.policy.active.name}`),
+        el("span", null, actives.length === 1 ? `Politica: ${actives[0].name}` : `Politicas: ${actives.map((p) => p.name).join(", ")}`),
         pill(s.scheduler.enabled && s.scheduler.running, s.scheduler.enabled ? "Ingesta activa" : "Ingesta pausada"),
         pill(
           worker.enabled && worker.running && !worker.paused && !worker.outsideHours,
@@ -417,7 +425,186 @@
   $("scrim").addEventListener("click", () => document.body.classList.remove("menu-open"));
   window.addEventListener("hashchange", route);
 
+  // ---------- Politicas activas: lo mismo que valida el servidor (src/policies/activeSet.ts) ----------
+  const TEXT_KEYS = ["clients", "senders", "countries", "networks", "mccmnc", "vendors"];
+  const norm = (v) => String(v).trim().toLowerCase();
+  const normDomain = (v) => norm(v).replace(/^www\./, "");
+  function domainCovers(outer, inner) {
+    const o = normDomain(outer);
+    const i = normDomain(inner);
+    if (o === i) return true;
+    if (!o.startsWith("*.")) return false;
+    const base = o.slice(2);
+    const ib = i.startsWith("*.") ? i.slice(2) : i;
+    return ib === base || ib.endsWith(`.${base}`);
+  }
+  /** `first` toma todos los SMS que tomaria `second`. */
+  function covers(first, second) {
+    const a = first.rules.match || {};
+    const b = second.rules.match || {};
+    const list = (m, k) => m[k] || [];
+    const textOk = TEXT_KEYS.every((k) => {
+      if (!list(a, k).length) return true;
+      const theirs = new Set(list(a, k).map(norm));
+      return list(b, k).length > 0 && list(b, k).every((v) => theirs.has(norm(v)));
+    });
+    if (!textOk) return false;
+    if (!list(a, "domains").length) return true;
+    return list(b, "domains").length > 0 && list(b, "domains").every((d) => list(a, "domains").some((o) => domainCovers(o, d)));
+  }
+  const BASE_NAMES = { dia_vencido: "dia vencido", semana_anterior: "semana anterior" };
+  /**
+   * Problema de las activas de `list` (ordenada por prioridad), o null:
+   * { kind: "descarte" | "tapada", message, policy?, by? }.
+   */
+  function activeSetProblem(list) {
+    const active = list.filter((p) => p.enabled);
+    const visiting = active.filter((p) => p.rules.selection.action === "visitar");
+    const discard = visiting.find((p) => p.rules.selection.base === "semana_referencia");
+    const bad = discard ? visiting.filter((p) => BASE_NAMES[p.rules.selection.base]) : [];
+    if (discard && bad.length) {
+      const names = bad.map((p) => `"${p.name}" (${BASE_NAMES[p.rules.selection.base]})`).join(", ");
+      return {
+        kind: "descarte",
+        message: `${names} no puede estar activa junto con "${discard.name}" (semana de referencia). Con semana de referencia solo se guardan los SMS elegidos, y esa base necesita todos los SMS guardados: elegiria sobre casi nada. Apaga una de las dos.`,
+      };
+    }
+    for (let i = 0; i < active.length; i++) {
+      const by = active.slice(0, i).find((q) => covers(q, active[i]));
+      if (by) {
+        return {
+          kind: "tapada",
+          policy: active[i],
+          by,
+          message: `"${active[i].name}" nunca recibiria SMS: "${by.name}" esta antes en el orden y toma todos los que tomaria ella. Activarla asi no haria nada.`,
+        };
+      }
+    }
+    return null;
+  }
+  /** Activa que tapa a `p` en `list` (nunca recibe SMS), o null. */
+  function shadowedBy(list, p) {
+    const active = list.filter((x) => x.enabled);
+    const i = active.findIndex((x) => x.id === p.id);
+    if (i < 0) return null;
+    return active.slice(0, i).find((q) => covers(q, p)) || null;
+  }
+  /** `list` con `p` movida justo antes de `before`. */
+  function moveBefore(list, p, before) {
+    const out = list.filter((x) => x.id !== p.id);
+    out.splice(out.findIndex((x) => x.id === before.id), 0, p);
+    return out;
+  }
+
+  /**
+   * Modal generico. buttons: [{ label, value, cls }]. Devuelve el value del
+   * boton elegido (null si se cierra con Escape).
+   */
+  function modal({ title, message, details = [], buttons, tone = "bad" }) {
+    const dialog = $("cm-modal");
+    $("cm-modal-title").textContent = title;
+    const box = $("cm-modal-box");
+    box.className = `info ${tone}`;
+    box.replaceChildren(el("p", null, message));
+    if (details.length) {
+      const ul = el("ul");
+      for (const d of details) ul.append(el("li", null, d));
+      box.append(ul);
+    }
+    const actions = $("cm-modal-actions");
+    return new Promise((resolve) => {
+      const done = (value) => {
+        dialog.removeEventListener("cancel", onCancel);
+        dialog.close();
+        resolve(value);
+      };
+      const onCancel = (e) => {
+        e.preventDefault();
+        done(null);
+      };
+      actions.replaceChildren(
+        ...buttons.map((b) => {
+          const btn = el("button", { class: `btn ${b.cls || ""}`, type: "button" }, b.label);
+          btn.addEventListener("click", () => done(b.value));
+          return btn;
+        })
+      );
+      dialog.addEventListener("cancel", onCancel);
+      dialog.showModal();
+      const primary = actions.querySelector(".primary") || actions.lastElementChild;
+      if (primary) primary.focus();
+    });
+  }
+
+  const VISITS_PER_SESSION_HOUR = 1800;
+  /**
+   * Antes de aplicar un cambio de politicas. `next` = como quedaria la lista
+   * (por prioridad). Si no se puede usar, modal de bloqueo (con el arreglo,
+   * si hay uno); si las activas pasan la capacidad del worker, pide confirmar.
+   * Devuelve { ok, order }: order = ids a guardar ANTES del cambio (el arreglo
+   * elegido), o null.
+   */
+  async function guardActiveSet(next, { concurrency = 4, verb = "Este cambio" } = {}) {
+    const problem = activeSetProblem(next);
+    if (problem) {
+      let fixed = null;
+      if (problem.kind === "tapada") {
+        const candidate = moveBefore(next, problem.policy, problem.by);
+        if (!activeSetProblem(candidate)) fixed = candidate;
+      }
+      const details = problem.kind === "tapada"
+        ? [
+            `Cada SMS va a la primera activa que lo toma, en el orden de Politicas.`,
+            fixed
+              ? `Arreglo: poner "${problem.policy.name}" antes de "${problem.by.name}". Asi "${problem.policy.name}" toma lo suyo y "${problem.by.name}" el resto.`
+              : `Las dos toman los mismos SMS: acota la coincidencia de una (clientes, senders, dominios) o apaga la otra.`,
+          ]
+        : [];
+      const choice = await modal({
+        title: `${verb}: no se puede aplicar`,
+        message: problem.message,
+        details,
+        buttons: [
+          { label: "Cancelar", value: null },
+          ...(fixed ? [{ label: `Poner "${problem.policy.name}" primero y seguir`, value: "fix", cls: "primary" }] : []),
+        ],
+      });
+      if (choice !== "fix") return { ok: false, order: null };
+      next = fixed;
+    }
+    const visiting = next.filter((p) => p.enabled && p.rules.selection.action === "visitar");
+    const capacity = concurrency * VISITS_PER_SESSION_HOUR;
+    const capped = visiting.filter((p) => p.rules.limits && p.rules.limits.perHour);
+    const sum = capped.reduce((a, p) => a + p.rules.limits.perHour, 0);
+    if (visiting.length > 1 && capped.length === visiting.length && sum > capacity) {
+      const go = await modal({
+        title: "Pasa la capacidad del worker",
+        tone: "warn",
+        message: `Los topes por hora de las activas suman ${fmtNum(sum)} visitas y el worker hace unas ${fmtNum(capacity)} por hora con ${concurrency} sesiones de Chromium. La cola va a crecer y las visitas van a llegar tarde.`,
+        details: visiting.map((p) => `${p.name}: ${fmtNum(p.rules.limits.perHour)}/hora`),
+        buttons: [
+          { label: "Cancelar", value: null },
+          { label: "Aplicar igual", value: "ok", cls: "primary" },
+        ],
+      });
+      if (go !== "ok") return { ok: false, order: null };
+    }
+    return { ok: true, order: problem ? next.map((p) => p.id) : null };
+  }
+
+  /** Error 400 del servidor por una combinacion invalida (otra persona cambio algo a la vez). */
+  async function showActiveSetError(err) {
+    await modal({
+      title: "No se aplico el cambio",
+      message: (err.details && err.details.join(" · ")) || err.message,
+      details: ["La lista se actualizo con lo que hay ahora: revisala y volve a intentar."],
+      buttons: [{ label: "Entendido", value: null, cls: "primary" }],
+    });
+  }
+  const isActiveSetError = (err) => err && err.status === 400 && /combinar esas politicas/.test(err.message || "");
+
   window.CM = {
+    shadowedBy, activeSetProblem, guardActiveSet, showActiveSetError, isActiveSetError, modal,
     $, el, api, errorText, showBanner, hideBanner,
     fmtNum, fmtDate, fmtValue, fmtAgo, kv, table, subtabs,
     onEnter, onLeave, onTab, go, setTabDot,

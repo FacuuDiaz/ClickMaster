@@ -59,11 +59,12 @@ export interface WorkerSettings {
  * horario global de visitas, o sin politica activa (solo la instancia de
  * produccion: los tests arman workers sin politicas).
  */
-export type WaitReason = "fuera_de_horario" | "sin_politica";
+export type WaitReason = "fuera_de_horario" | "sin_politica" | "politicas_invalidas";
 export type WorkerGate = () => WaitReason | null;
 
 const hoursGate: WorkerGate = () => (withinVisitHours(new Date()) ? null : "fuera_de_horario");
-export const productionGate: WorkerGate = () => (policiesCache.active().length === 0 ? "sin_politica" : hoursGate());
+export const productionGate: WorkerGate = () =>
+  policiesCache.active().length === 0 ? "sin_politica" : policiesCache.problem() ? "politicas_invalidas" : hoursGate();
 
 export interface WorkerDeps {
   settings?: Partial<WorkerSettings>;
@@ -91,6 +92,17 @@ function emptyStats(): WorkerStats {
 const SUMMARY_INTERVAL_MS = 60_000;
 
 /** Opciones de visita de la politica; lo que no define queda en el default global. */
+const RECENT_MS = 3_600_000;
+
+/** Dominio del link (para mostrar en Operacion), o null si no es una URL. */
+function hostOf(link: string): string | null {
+  try {
+    return new URL(link).hostname.replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}
+
 export function visitOptionsFor(policy: Policy | null): VisitOptions {
   const v = policy?.rules.visit;
   if (!v) return {};
@@ -129,6 +141,11 @@ export class ProcessingWorker {
   private pauseHolders = 0;
   private active = 0;
   private buffer: ClaimedJob[] = [];
+  // Lo que se ve en Operacion: visitas en curso y lo visitado en la ultima
+  // hora, por politica. Solo en memoria (acotado: una entrada por visita de
+  // la ultima hora, ~7.200 con 4 sesiones).
+  private readonly inFlight = new Map<number, { jobId: number; policyId: number | null; domain: string | null; startedAt: Date }>();
+  private recentVisits: { at: number; policyId: number | null; ok200: boolean }[] = [];
   private readonly signal = new Signal();
   private loopDone: Promise<void> | null = null;
   private timers: NodeJS.Timeout[] = [];
@@ -171,6 +188,33 @@ export class ProcessingWorker {
     return this.running;
   }
 
+  private noteVisit(at: Date, policyId: number | null, ok200: boolean): void {
+    this.recentVisits.push({ at: at.getTime(), policyId, ok200 });
+    const cutoff = at.getTime() - RECENT_MS;
+    let drop = 0;
+    while (drop < this.recentVisits.length && this.recentVisits[drop].at < cutoff) drop++;
+    if (drop) this.recentVisits = this.recentVisits.slice(drop);
+  }
+
+  /** Por politica: visitas en curso, en el buffer y de la ultima hora (con 200). */
+  byPolicy(now = Date.now()): { policyId: number | null; current: number; buffered: number; lastHour: number; lastHour200: number }[] {
+    const rows = new Map<string, { policyId: number | null; current: number; buffered: number; lastHour: number; lastHour200: number }>();
+    const row = (policyId: number | null) => {
+      const key = String(policyId);
+      if (!rows.has(key)) rows.set(key, { policyId, current: 0, buffered: 0, lastHour: 0, lastHour200: 0 });
+      return rows.get(key) as { policyId: number | null; current: number; buffered: number; lastHour: number; lastHour200: number };
+    };
+    for (const v of this.inFlight.values()) row(v.policyId).current++;
+    for (const j of this.buffer) row(j.policyId).buffered++;
+    for (const v of this.recentVisits) {
+      if (v.at < now - RECENT_MS) continue;
+      const r = row(v.policyId);
+      r.lastHour++;
+      if (v.ok200) r.lastHour200++;
+    }
+    return [...rows.values()].sort((a, b) => b.lastHour - a.lastHour || b.current - a.current);
+  }
+
   status() {
     return {
       workerId: this.workerId,
@@ -183,6 +227,9 @@ export class ProcessingWorker {
       buffered: this.buffer.length,
       browserOpen: this.browser.isOpen,
       browserRecycled: this.browser.recycled,
+      // Que esta visitando ahora (una fila por sesion de Chromium ocupada).
+      current: [...this.inFlight.values()].sort((a, b) => a.startedAt.getTime() - b.startedAt.getTime()),
+      byPolicy: this.byPolicy(),
       concurrency: this.settings.concurrency,
       // Desde que arranco el proceso (lo acumulado + el periodo en curso).
       totals: Object.fromEntries(
@@ -374,8 +421,15 @@ export class ProcessingWorker {
       const maxAttempts = policy?.rules.visit.maxAttempts ?? s.maxAttempts;
 
       const startedAt = new Date();
-      const visit = await this.visitFn(link, visitOptionsFor(policy));
+      this.inFlight.set(job.id, { jobId: job.id, policyId: job.policyId, domain: hostOf(link), startedAt });
+      let visit: VisitResult;
+      try {
+        visit = await this.visitFn(link, visitOptionsFor(policy));
+      } finally {
+        this.inFlight.delete(job.id);
+      }
       const finishedAt = new Date();
+      this.noteVisit(finishedAt, job.policyId, visit.httpStatus === 200);
       this.stats.visits++;
       this.stats.visitMsTotal += finishedAt.getTime() - startedAt.getTime();
 

@@ -11,7 +11,7 @@ import { createApp } from "../../src/http/app";
 import { ingestWindow } from "../../src/service/ingestService";
 import { forgetCapture } from "../../src/captures/analyze";
 import { insertCapture, purgeCaptures } from "../../src/captures/repo";
-import { createPolicy, policiesCache } from "../../src/policies/repo";
+import { createPolicy, policiesCache, setActivePolicy } from "../../src/policies/repo";
 import { policyInputSchema } from "../../src/policies/schema";
 import { count, resetTables, rows, setupTestDb } from "../helpers/db";
 import { rawRecord } from "../helpers/fixtures";
@@ -126,7 +126,9 @@ describe("capturas en la ingesta", () => {
 
 describe("rutas /admin/captures", () => {
   test("pedir, ver, buscar, simular, reprocesar sin duplicar, conservar y descartar", async () => {
-    await createPolicy(policyInputSchema.parse({ name: "nunca beta", enabled: true, rules: { match: { clients: ["BETA"] }, selection: { action: "no_visitar" } } }), { name: "t", ip: null });
+    const beta = await createPolicy(policyInputSchema.parse({ name: "nunca beta", enabled: false, rules: { match: { clients: ["BETA"] }, selection: { action: "no_visitar" } } }), { name: "t", ip: null });
+    // Solo esta activa ("todo", del beforeEach, la taparia: tiene mas prioridad y toma todo).
+    await setActivePolicy(beta.id, { name: "t", ip: null });
     respond = () => ok([...records(4, "ACME"), ...records(2, "BETA").map((r, i) => ({ ...r, client_message_id: `b-${i}`, vendor_message_id: `vb-${i}` }))]);
 
     const created = await call("POST", "/admin/captures", { start: WINDOW.start.toISOString(), end: WINDOW.end.toISOString() });

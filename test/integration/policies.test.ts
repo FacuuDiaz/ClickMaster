@@ -8,7 +8,8 @@ import { reportsPool } from "../../src/db/reportsPool";
 import { createApp } from "../../src/http/app";
 import { NoActivePolicyError, ingestWindow, runDueWindows, runManualWindow } from "../../src/service/ingestService";
 import { claimJobs } from "../../src/db/processingRepo";
-import { createPolicy, deletePolicy, ensureSingleActive, policiesCache, seedDefaultPolicies, setActivePolicy } from "../../src/policies/repo";
+import { createPolicy, deletePolicy, policiesCache, reorderPolicies, seedDefaultPolicies, setActivePolicy, setPolicyEnabled, updatePolicy } from "../../src/policies/repo";
+import { ActivePolicyConflictError } from "../../src/policies/activeSet";
 import { runPendingChanges } from "../../src/policies/retake";
 import { sweepClosedDays } from "../../src/policies/windowSelect";
 import { parseApiDate } from "../../src/edr/apiTime";
@@ -237,7 +238,7 @@ describe("politicas en la ingesta", () => {
   });
 });
 
-describe("una sola activa y cambios en ejecucion", () => {
+describe("varias activas y cambios en ejecucion", () => {
   const status = async (ids: number[]) =>
     (await rows("SELECT id, status, skip_reason, clicks, attempts FROM sms_processing WHERE id IN (?) ORDER BY edr_date, id", [ids])).map((r) => [
       r.status,
@@ -246,29 +247,88 @@ describe("una sola activa y cambios en ejecucion", () => {
     ]);
   const allIds = async () => (await rows("SELECT id FROM sms_processing ORDER BY edr_date, id")).map((r) => Number(r.id));
 
-  test("activar una apaga la otra; tambien se puede quedar sin ninguna", async () => {
-    const a = await createPolicy(policyInput({ name: "A", rules: {} }), actor);
-    const b = await createPolicy(policyInput({ name: "B", rules: {} }), actor);
+  test("varias activas: se prenden y apagan de a una; activar solo una sigue disponible", async () => {
+    const a = await createPolicy(policyInput({ name: "A", rules: { match: { clients: ["A"] } } }), actor);
+    const b = await createPolicy(policyInput({ name: "B", rules: { match: { clients: ["B"] } } }), actor);
     await policiesCache.refresh();
-    assert.deepEqual(policiesCache.active().map((p) => p.id), [b.id]);
+    assert.deepEqual(policiesCache.active().map((p) => p.id), [a.id, b.id]);
     assert.ok(a.changeId && b.changeId);
 
-    const back = await setActivePolicy(a.id, actor);
-    assert.ok(back.changeId);
+    const off = await setPolicyEnabled(b.id, false, actor);
+    assert.ok(off.changeId);
     assert.deepEqual(policiesCache.active().map((p) => p.id), [a.id]);
-    // Activar la que ya esta activa no es un cambio.
-    assert.equal((await setActivePolicy(a.id, actor)).changeId, null);
+    // Prender la que ya esta prendida no es un cambio.
+    assert.equal((await setPolicyEnabled(a.id, true, actor)).changeId, null);
+    await setPolicyEnabled(b.id, true, actor);
+    assert.deepEqual(policiesCache.active().map((p) => p.id), [a.id, b.id]);
 
+    // Solo el ultimo cambio queda pendiente, pero lleva las politicas de los reemplazados.
+    assert.equal(await count("SELECT COUNT(*) FROM policy_changes WHERE status = 'pendiente'"), 1);
+    const [last] = await rows("SELECT affected FROM policy_changes WHERE status = 'pendiente'");
+    const affected = typeof last.affected === "string" ? JSON.parse(last.affected) : last.affected;
+    assert.deepEqual([...affected].sort(), [a.id, b.id].sort());
+
+    // Cambiar el orden entre activas es un cambio (re-asigna quien toma cada SMS); entre apagadas no.
+    const c = await createPolicy(policyInput({ name: "C", enabled: false, rules: {} }), actor);
+    assert.ok((await reorderPolicies([b.id, a.id, c.id], actor)).changeId);
+    assert.equal((await reorderPolicies([b.id, c.id, a.id], actor)).changeId, null);
+    assert.deepEqual(policiesCache.active().map((p) => p.id), [b.id, a.id]);
+
+    // "Dejar solo esta" (API anterior) apaga las demas.
+    await setActivePolicy(a.id, actor);
+    assert.deepEqual(policiesCache.active().map((p) => p.id), [a.id]);
     await setActivePolicy(null, actor);
     assert.equal(policiesCache.active().length, 0);
-    // Solo el ultimo cambio queda pendiente.
-    assert.equal(await count("SELECT COUNT(*) FROM policy_changes WHERE status = 'pendiente'"), 1);
+  });
 
-    // Datos viejos con dos activas: queda la primera.
-    await pool.query("UPDATE policies SET enabled = 1");
-    assert.equal(await ensureSingleActive(), 1);
+  test("con semana de referencia activa no se puede activar dia vencido ni semana anterior", async () => {
+    const ref = policyInput({
+      name: "ref",
+      rules: { match: { clients: ["R"] }, selection: { percentage: 5, base: "semana_referencia", weekStart: "2026-11-02" } },
+    });
+    await createPolicy(ref, actor);
+    await assert.rejects(
+      createPolicy(policyInput({ name: "vencido", rules: { selection: { base: "dia_vencido" } } }), actor),
+      ActivePolicyConflictError
+    );
+    const weekly = await createPolicy(policyInput({ name: "semanal", enabled: false, rules: { selection: { base: "semana_anterior" } } }), actor);
+    await assert.rejects(setPolicyEnabled(weekly.id, true, actor), ActivePolicyConflictError);
+    // Ventana y dia anterior si se pueden combinar.
+    await createPolicy(policyInput({ name: "ventana", rules: { match: { clients: ["V"] } } }), actor);
+    await createPolicy(policyInput({ name: "ayer", rules: { match: { clients: ["Y"] }, selection: { base: "dia_anterior" } } }), actor);
     await policiesCache.refresh();
-    assert.deepEqual(policiesCache.active().map((p) => p.id), [a.id]);
+    assert.deepEqual(policiesCache.active().map((p) => p.name), ["ref", "ventana", "ayer"]);
+  });
+
+  test("dos clientes activos: cada uno con su porcentaje; lo que no toma ninguno usa el default", async () => {
+    const a = (await createPolicy(policyInput({ name: "A", rules: { match: { clients: ["A"] }, selection: { percentage: 50 } } }), actor)).id;
+    const b = (await createPolicy(policyInput({ name: "B", rules: { match: { clients: ["B"] }, selection: { percentage: 100 } } }), actor)).id;
+    await ingest([...sms(10, "A", T0), ...sms(4, "B", T0), ...sms(3, "C", T0)], T0, T0);
+    const pending = async (id: number | null) =>
+      count(`SELECT COUNT(*) FROM sms_processing WHERE policy_id ${id === null ? "IS NULL" : "= ?"} AND status = 'pending'`, id === null ? [] : [id]);
+    assert.equal(await pending(a), 5);
+    assert.equal(await pending(b), 4);
+    assert.equal(await pending(null), 0);
+    // Contadores por minuto: una fila por politica activa, con lo que tomo cada una.
+    const counted = await rows("SELECT policy_id, SUM(matched) AS n, COUNT(*) AS minutes FROM ingest_minute_policy_counts GROUP BY policy_id ORDER BY policy_id");
+    assert.deepEqual(counted.map((r) => [Number(r.policy_id), Number(r.n), Number(r.minutes)]), [[a, 10, 60], [b, 4, 60]]);
+  });
+
+  test("cambiar un cliente re-elige solo ese: el otro (aleatorio) no se vuelve a sortear", async () => {
+    const a = await createPolicy(policyInput({ name: "A", rules: { match: { clients: ["A"] }, selection: { percentage: 20, strategy: "intercalado" } } }), actor);
+    const b = (await createPolicy(policyInput({ name: "B", rules: { match: { clients: ["B"] }, selection: { percentage: 50, strategy: "aleatorio" } } }), actor)).id;
+    await runPendingChanges(T0);
+    await ingest([...sms(10, "A", T0), ...sms(10, "B", T0)], T0, T0);
+    const chosenB = async () => (await rows("SELECT id FROM sms_processing WHERE policy_id = ? AND status = 'pending' ORDER BY id", [b])).map((r) => Number(r.id));
+    const before = await chosenB();
+    assert.equal(before.length, 5);
+
+    const rules = policyInput({ name: "A", rules: { match: { clients: ["A"] }, selection: { percentage: 50, strategy: "intercalado" } } }).rules;
+    await updatePolicy(a.id, { name: "A", enabled: true, rules }, actor, T0);
+    await runPendingChanges(new Date(T0.getTime() + 3600_000));
+    // A se re-eligio (50 %; los 2 que ya estaban en cola se quedan, como en cualquier retome).
+    assert.ok((await count("SELECT COUNT(*) FROM sms_processing WHERE policy_id = ? AND status = 'pending'", [a.id])) >= 5);
+    assert.deepEqual(await chosenB(), before);
   });
 
   test("cambio de ventana a ventana: retoma el contenido del dia, lo clickeado se deja y cuenta", async () => {
@@ -530,11 +590,10 @@ describe("rutas /admin/policies", () => {
       draft: { name: "nueva", rules: { match: { clients: ["A"] }, selection: { percentage: 50 } } },
     });
     assert.equal(preview.status, 200);
-    // Se estima como si la nueva fuera LA activa (aunque este apagada): B no cuenta.
-    assert.equal(preview.body.rows.some((r: any) => r.name === "B"), false);
-    const draftRow = preview.body.rows.find((r: any) => r.name === "nueva");
-    assert.equal(draftRow.matched, 6);
-    assert.equal(draftRow.estimatedVisits, 3);
+    // La nueva se estima activa, al final del orden: B (primera, toma todo) se queda con los 6.
+    const rowOf = (name: string) => preview.body.rows.find((r: any) => r.name === name);
+    assert.equal(rowOf("B").matched, 6);
+    assert.equal(rowOf("nueva").matched, 0);
 
     assert.equal((await http("DELETE", `/admin/policies/${a.body.id}`)).status, 200);
     assert.equal((await http("DELETE", `/admin/policies/${a.body.id}`)).status, 404);
@@ -542,7 +601,7 @@ describe("rutas /admin/policies", () => {
     const audit = await http("GET", "/admin/audit?entity=policy");
     assert.deepEqual(
       audit.body.items.map((i: any) => i.action),
-      ["delete", "reorder", "update", "change", "deactivate", "create", "change", "create", "delete", "create"]
+      ["delete", "reorder", "change", "update", "change", "create", "change", "create", "delete", "create"]
     );
     assert.equal(audit.body.items[0].actor, "tester");
   });
@@ -565,6 +624,50 @@ describe("rutas /admin/policies", () => {
     assert.equal(changes[0].status, "aplicado");
     assert.equal(changes[0].toName, "A");
     assert.equal(changes[0].repeatMode, "doble");
+
+    // Prender otra sin apagar la primera. A (sin filtro, primera) toma todo: B detras de A nunca
+    // recibiria SMS -> 400. Con B antes en el orden, si.
+    const b = await http("POST", "/admin/policies", { name: "B", enabled: false, rules: { match: { clients: ["B"] }, selection: { base: "dia_vencido" } } });
+    const hidden = await http("POST", `/admin/policies/${b.body.id}/enabled`, { enabled: true });
+    assert.equal(hidden.status, 400);
+    assert.match(hidden.body.details[0], /"B" nunca recibiria SMS: "A" esta antes/);
+    const allIds = async () => (await http("GET", "/admin/policies")).body.policies.map((p: any) => p.id) as number[];
+    const rest = (await allIds()).filter((id) => id !== a.body.id && id !== b.body.id);
+    assert.equal((await http("POST", "/admin/policies/reorder", { ids: [b.body.id, a.body.id, ...rest] })).status, 200);
+    const on = await http("POST", `/admin/policies/${b.body.id}/enabled`, { enabled: true });
+    assert.equal(on.status, 200);
+    assert.deepEqual(on.body.policies.filter((p: any) => p.enabled).map((p: any) => p.name), ["B", "A"]);
+    // Volver a poner A primero dejaria a B tapada.
+    assert.equal((await http("POST", "/admin/policies/reorder", { ids: [a.body.id, b.body.id, ...rest] })).status, 400);
+    const ref = await http("POST", "/admin/policies", {
+      name: "ref",
+      enabled: true,
+      rules: { selection: { percentage: 5, base: "semana_referencia", weekStart: "2026-11-02" } },
+    });
+    assert.equal(ref.status, 400);
+    assert.match(ref.body.details[0], /semana de referencia/);
+    const status = await http("GET", "/admin/status");
+    assert.deepEqual(status.body.policy.actives.map((p: any) => p.name), ["B", "A"]);
+    assert.equal(status.body.policy.problem, null);
+    assert.equal((await http("POST", `/admin/policies/${b.body.id}/enabled`, { enabled: "si" })).status, 400);
+  });
+
+  test("activas mal configuradas en la base (editadas a mano): todo queda en espera", async () => {
+    const a = await createPolicy(policyInput({ name: "todo", rules: {} }), actor);
+    const b = await createPolicy(policyInput({ name: "acme", enabled: false, rules: { match: { clients: ["ACME"] } } }), actor);
+    await pool.query("UPDATE policies SET enabled = 1 WHERE id = ?", [b.id]);
+    await policiesCache.refresh();
+    assert.match(policiesCache.problem() ?? "", /"acme" nunca recibiria SMS/);
+    assert.equal(productionGate(), "politicas_invalidas");
+    const tick = await runDueWindows({ fetcher: async () => [], now: () => T0 });
+    assert.equal(tick?.waiting, true);
+    const status = await http("GET", "/admin/status");
+    assert.match(status.body.policy.problem, /nunca recibiria SMS/);
+    await assert.rejects(runManualWindow({ start: T0, end: new Date(T0.getTime() + 1800_000) }), NoActivePolicyError);
+    // Se arregla apagando una: vuelve a andar.
+    await setPolicyEnabled(a.id, false, actor);
+    assert.equal(policiesCache.problem(), null);
+    assert.notEqual(productionGate(), "politicas_invalidas");
   });
 
   test("estrategias con su ejemplo", async () => {

@@ -7,7 +7,7 @@ import { createApp } from "./http/app";
 import { Scheduler } from "./service/scheduler";
 import { processingWorker } from "./worker/processingWorker";
 import { settingsStore } from "./settings/store";
-import { ensureSingleActive, policiesCache, seedDefaultPolicies } from "./policies/repo";
+import { policiesCache, seedDefaultPolicies } from "./policies/repo";
 import { recordStart, recordStop } from "./db/appStartsRepo";
 import { startMemoryLog } from "./service/memoryMonitor";
 
@@ -22,7 +22,6 @@ async function main() {
   await settingsStore.reload();
   settingsStore.startPolling();
   await seedDefaultPolicies();
-  await ensureSingleActive();
   await policiesCache.refresh();
   policiesCache.startPolling();
 

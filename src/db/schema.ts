@@ -259,7 +259,7 @@ const CREATE_POLICIES = `
  * expires_at NULL = conservada (no vence).
  */
 /**
- * Cambios de la politica activa en tiempo de ejecucion (activar otra,
+ * Cambios en las politicas activas en tiempo de ejecucion (activar otra,
  * desactivarla o editar sus reglas). Cada cambio retoma el contenido del dia
  * desde period_start (re-asigna y vuelve a elegir); repeat_mode dice que
  * hacer si se vuelve a elegir un SMS ya clickeado: igual = cuenta el click
@@ -280,6 +280,7 @@ const CREATE_POLICY_CHANGES = `
     applied_at      DATETIME(3)   NULL,
     result          JSON          NULL,
     error           VARCHAR(512)  NULL,
+    affected        JSON          NULL,
     KEY idx_status (status),
     KEY idx_to_period (to_policy_id, period_start)
   );
@@ -301,8 +302,9 @@ const CREATE_ALARIS_USAGE_DAYS = `
   );
 `;
 
-// Cuantos SMS llegaron por minuto (de edr_date), con y sin link, y cuantos
-// tomo la politica activa. Se escribe siempre al ingestar (solo minutos
+// Cuantos SMS llegaron por minuto (de edr_date), con y sin link. Lo que tomo
+// cada politica va en ingest_minute_policy_counts (policy_id / matched de
+// aca son de la version con una sola activa: se copian alla y ya no se usan). Se escribe siempre al ingestar (solo minutos
 // completos de la ventana: reingestar un rango reescribe el mismo valor).
 // Con la base semana_referencia es lo unico que queda de los no elegidos.
 const CREATE_INGEST_MINUTE_COUNTS = `
@@ -321,6 +323,19 @@ const CREATE_INGEST_MINUTE_COUNTS = `
 // juntaban en memoria y una hora de produccion (~460.000 SMS) llenaba el heap
 // de Node. Solo hay una ingesta a la vez (lock), asi que se vacia al empezar
 // y al terminar cada ventana. Una fila por identidad: gana la ultima version.
+// Cuantos SMS (con link, visitables) tomo cada politica activa por minuto.
+// Hay fila para cada politica que estaba activa en ese minuto, aunque sea 0:
+// asi se distingue "no tomo nada" de "no estaba activa" (la proporcion de la
+// cuota se calcula solo sobre los minutos en que estuvo activa).
+const CREATE_INGEST_MINUTE_POLICY_COUNTS = `
+  CREATE TABLE IF NOT EXISTS ingest_minute_policy_counts (
+    policy_id    INT UNSIGNED NOT NULL,
+    minute_start DATETIME     NOT NULL,
+    matched      INT UNSIGNED NOT NULL,
+    PRIMARY KEY (policy_id, minute_start)
+  );
+`;
+
 const CREATE_INGEST_BUFFER = `
   CREATE TABLE IF NOT EXISTS ingest_buffer (
     id                BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -407,6 +422,12 @@ export async function ensureSchema(): Promise<void> {
   await pool.query(CREATE_POLICY_CHANGES);
   await pool.query(CREATE_ALARIS_USAGE_DAYS);
   await pool.query(CREATE_INGEST_MINUTE_COUNTS);
+  await pool.query(CREATE_INGEST_MINUTE_POLICY_COUNTS);
+  // Lo contado por la version con una sola activa (idempotente: INSERT IGNORE).
+  await pool.query(
+    `INSERT IGNORE INTO ingest_minute_policy_counts (policy_id, minute_start, matched)
+     SELECT policy_id, minute_start, matched FROM ingest_minute_counts WHERE policy_id IS NOT NULL`
+  );
   await pool.query(CREATE_INGEST_BUFFER);
   await pool.query(CREATE_APP_STARTS);
 
@@ -414,6 +435,10 @@ export async function ensureSchema(): Promise<void> {
     if (!(await columnExists("sms_link_checks", column.name))) {
       await pool.query(`ALTER TABLE sms_link_checks ADD COLUMN ${column.ddl}`);
     }
+  }
+  // Varias activas: politicas que toca un cambio ademas de from/to (ver retake.ts).
+  if (!(await columnExists("policy_changes", "affected"))) {
+    await pool.query("ALTER TABLE policy_changes ADD COLUMN affected JSON NULL");
   }
   for (const column of SMS_PROCESSING_COLUMNS) {
     if (!(await columnExists("sms_processing", column.name))) {

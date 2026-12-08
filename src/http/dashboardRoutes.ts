@@ -87,8 +87,11 @@ function filtersOf(q: ListFilters): ListFilters {
   return { name: q.name, text: q.text, number: q.number, outcome: q.outcome, http: q.http };
 }
 
+const policyParam = z.union([z.literal("ninguna"), z.coerce.number().int().positive()]).optional();
+
 const checksQuery = z.object({
   group: z.enum(Object.keys(OUTCOME_GROUPS) as [string, ...string[]]).optional(),
+  policy: policyParam,
   ...searchQuery,
   http: z
     .string()
@@ -101,7 +104,7 @@ const checksQuery = z.object({
 
 const smsQuery = z.object({
   status: z.enum(["pending", "processing", "retry", "success", "failed", "skipped"]).optional(),
-  policy: z.union([z.literal("ninguna"), z.coerce.number().int().positive()]).optional(),
+  policy: policyParam,
   ...searchQuery,
   ...pageQuery,
 });
@@ -241,11 +244,11 @@ dashboardRouter.get("/dashboard/checks", async (req, res) => {
   if (cursor === null) return void res.status(400).json({ error: "cursor invalido" });
   const { from, to } = range.data;
   const filters = filtersOf(q.data);
-  const key = `checks:${from.getTime()}:${to.getTime()}:${q.data.group ?? ""}:${JSON.stringify(filters)}:${q.data.cursor ?? ""}:${q.data.limit}`;
+  const key = `checks:${from.getTime()}:${to.getTime()}:${q.data.group ?? ""}:${q.data.policy ?? ""}:${JSON.stringify(filters)}:${q.data.cursor ?? ""}:${q.data.limit}`;
   try {
     res.json(
       await cached(key, () =>
-        listChecks({ from, to, group: q.data.group as keyof typeof OUTCOME_GROUPS | undefined, filters, cursor, limit: q.data.limit })
+        listChecks({ from, to, group: q.data.group as keyof typeof OUTCOME_GROUPS | undefined, policy: q.data.policy, filters, cursor, limit: q.data.limit })
       )
     );
   } catch (err) {

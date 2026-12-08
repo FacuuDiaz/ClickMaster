@@ -161,6 +161,26 @@ describe("dashboard", () => {
     assert.equal((await get(`/dashboard/checks?${range(0, 60)}&outcome=inventado`)).status, 400);
   });
 
+  test("verificaciones por politica: columna y filtro (la politica del SMS)", async () => {
+    // Una visita fuera del rango de los demas tests, de un SMS con politica 7.
+    const [[job]] = await pool.query<RowDataPacket[]>("SELECT id, sms_content_id FROM sms_processing ORDER BY id LIMIT 1");
+    await pool.query("UPDATE sms_processing SET policy_id = 7 WHERE id = ?", [job.id]);
+    await pool.query(
+      `INSERT INTO sms_link_checks (sms_content_id, processing_id, link, checked_at, http_status, is_ok, response_time_ms, outcome, attempt)
+       VALUES (?, ?, 'https://x.test/p', ?, 200, 1, 100, 'cargada', 1)`,
+      [job.sms_content_id, job.id, at(-20)]
+    );
+    const items = async (q: string) => (await get(`/dashboard/checks?${range(-30, 0)}&limit=100${q}`)).body.items;
+    const all = await items("");
+    assert.deepEqual(all.map((i: any) => i.policyId), [7]);
+    assert.equal((await items("&policy=7")).length, 1);
+    assert.equal((await items("&policy=8")).length, 0);
+    assert.equal((await items("&policy=ninguna")).length, 0);
+    // Las del seed (sin processing_id) no tienen politica.
+    assert.equal((await get(`/dashboard/checks?${range(0, 60)}&limit=5`)).body.items[0].policyId, null);
+    assert.equal((await get(`/dashboard/checks?${range(0, 60)}&policy=abc`)).status, 400);
+  });
+
   test("busqueda en SMS: texto, destino, nombre y resultado", async () => {
     const items = async (q: string) => (await get(`/dashboard/sms?${range(0, 60)}&limit=100&${q}`)).body.items;
     const byText = await items(`text=${encodeURIComponent("Oferta 7:")}`);

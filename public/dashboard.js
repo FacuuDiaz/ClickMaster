@@ -455,10 +455,9 @@
       for (const [k, v] of Object.entries(SMS_STATUS)) sel.appendChild(el("option", { value: k }, v));
     }
     sel.value = state.filter;
-    $("tbl-policy").hidden = state.tab !== "sms";
   }
 
-  // Nombres de las politicas para la columna y el filtro de "SMS procesados".
+  // Nombres de las politicas para la columna y el filtro (Registros y SMS procesados).
   async function loadPolicies() {
     try {
       const data = await api("/admin/policies", new URLSearchParams());
@@ -490,7 +489,7 @@
   function renderChecksTable(items) {
     const table = el("table");
     const head = el("tr");
-    for (const h of ["Fecha", "Resultado", "HTTP", "Carga", "Intento", "Link", "SMS"]) head.appendChild(el("th", null, h));
+    for (const h of ["Fecha", "Resultado", "HTTP", "Carga", "Intento", "Politica", "Link", "SMS"]) head.appendChild(el("th", null, h));
     table.appendChild(el("thead")).appendChild(head);
     const body = table.appendChild(el("tbody"));
     for (const c of items) {
@@ -500,6 +499,7 @@
       tr.appendChild(el("td", { class: "num" }, c.httpStatus ?? "—"));
       tr.appendChild(el("td", { class: "num" }, fmtMs(c.responseTimeMs)));
       tr.appendChild(el("td", { class: "num" }, c.attempt ?? "—"));
+      tr.appendChild(el("td", null, c.jobId === null ? "—" : policyLabel(c.policyId)));
       const link = tr.appendChild(el("td", { class: "link" }, c.link));
       if (c.finalUrl) link.appendChild(el("div", { class: "err" }, `→ ${c.finalUrl}`));
       if (c.error && c.outcome !== "cargada") link.appendChild(el("div", { class: "err" }, String(c.error).split("\n")[0].slice(0, 160)));
@@ -546,7 +546,7 @@
     const params = rangeParams();
     params.set("limit", "25");
     if (state.filter) params.set(state.tab === "checks" ? "group" : "status", state.filter);
-    if (state.tab === "sms" && state.policy) params.set("policy", state.policy);
+    if (state.policy) params.set("policy", state.policy);
     const own = searchRange();
     if (own) {
       params.delete("preset");

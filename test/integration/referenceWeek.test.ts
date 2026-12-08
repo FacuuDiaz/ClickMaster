@@ -117,8 +117,9 @@ describe("base semana de referencia", () => {
     assert.equal(await count("SELECT COUNT(*) FROM sms_processing"), 5);
     assert.equal(await count("SELECT COUNT(*) FROM sms_processing WHERE policy_id = ? AND status = 'pending'", [id]), 5);
     assert.equal(await count("SELECT COUNT(*) FROM sms_content"), 5);
-    const [c] = await rows("SELECT SUM(total) AS total, SUM(with_link) AS link, SUM(matched) AS matched FROM ingest_minute_counts");
-    assert.deepEqual([Number(c.total), Number(c.link), Number(c.matched)], [20, 10, 10]);
+    const [c] = await rows("SELECT SUM(total) AS total, SUM(with_link) AS link FROM ingest_minute_counts");
+    assert.deepEqual([Number(c.total), Number(c.link)], [20, 10]);
+    assert.equal(await count("SELECT SUM(matched) FROM ingest_minute_policy_counts WHERE policy_id = ?", [id]), 10);
     // Se pidio solo el dia de referencia de hoy.
     assert.deepEqual(restRequests, ["2026.11.02"]);
 
@@ -189,8 +190,9 @@ describe("base semana de referencia", () => {
     assert.equal(run.jobsCreated, 5);
     assert.equal(await count("SELECT COUNT(*) FROM sms_processing WHERE policy_id = ? AND status = 'pending'", [id]), 5);
     assert.equal(await count("SELECT COUNT(*) FROM sms_content WHERE text LIKE '%bloqueado.com%'"), 0);
-    const [c] = await rows("SELECT SUM(total) AS total, SUM(with_link) AS link, SUM(matched) AS matched FROM ingest_minute_counts");
-    assert.deepEqual([Number(c.total), Number(c.link), Number(c.matched)], [20, 20, 10]);
+    const [c] = await rows("SELECT SUM(total) AS total, SUM(with_link) AS link FROM ingest_minute_counts");
+    assert.deepEqual([Number(c.total), Number(c.link)], [20, 20]);
+    assert.equal(await count("SELECT SUM(matched) FROM ingest_minute_policy_counts WHERE policy_id = ?", [id]), 10);
   });
 
   test("con otra politica activa se guarda todo, como siempre, y tambien se cuenta", async () => {
