@@ -6,6 +6,27 @@ import { runDueWindows } from "./ingestService";
 import { purgeCaptures } from "../captures/repo";
 
 const RETENTION_EVERY_MS = 60 * 60 * 1000;
+
+/** true si `p` termina (bien o mal) antes de `ms`. */
+export async function settlesWithin(p: Promise<unknown>, ms: number): Promise<boolean> {
+  if (!Number.isFinite(ms)) {
+    await p.catch(() => undefined);
+    return true;
+  }
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  const settled = p.then(
+    () => true as const,
+    () => true as const
+  );
+  try {
+    return await Promise.race([settled, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const RETENTION_CHUNK = 5000;
 const CAPTURE_PURGE_EVERY_MS = 10 * 60 * 1000;
 
@@ -38,13 +59,29 @@ export class Scheduler {
     this.schedule(0);
   }
 
-  async stop(): Promise<void> {
-    if (this.stopped) return;
-    this.stopped = true;
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = null;
-    await this.ticking;
-    log.info("scheduler: detenido");
+  /**
+   * Deja de agendar ticks y espera el que esta corriendo hasta `waitMs`.
+   * Devuelve false si la ingesta en curso sigue corriendo al vencer la espera:
+   * al apagar no se la espera entera (con el volumen de produccion una ventana
+   * tarda 15-20 min y docker mata el proceso a los 30 s). Cortarla es seguro:
+   * cada lote es una transaccion, la corrida queda "running" y la marca
+   * failInterruptedRuns, y la ventana se vuelve a pedir al arrancar.
+   */
+  async stop(waitMs = Infinity): Promise<boolean> {
+    if (!this.stopped) {
+      this.stopped = true;
+      if (this.timer) clearTimeout(this.timer);
+      this.timer = null;
+    }
+    const running = this.ticking;
+    if (!running) {
+      log.info("scheduler: detenido");
+      return true;
+    }
+    const done = await settlesWithin(running, waitMs);
+    if (done) log.info("scheduler: detenido");
+    else log.warn("scheduler: se deja la ingesta en curso sin terminar (se retoma al arrancar)", { waitMs });
+    return done;
   }
 
   status() {

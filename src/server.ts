@@ -4,7 +4,7 @@ import { assertDbConnection, pool } from "./db/pool";
 import { reportsPool } from "./db/reportsPool";
 import { ensureSchema } from "./db/schema";
 import { createApp } from "./http/app";
-import { Scheduler } from "./service/scheduler";
+import { Scheduler, settlesWithin } from "./service/scheduler";
 import { processingWorker } from "./worker/processingWorker";
 import { settingsStore } from "./settings/store";
 import { policiesCache, seedDefaultPolicies } from "./policies/repo";
@@ -12,6 +12,16 @@ import { recordStart, recordStop } from "./db/appStartsRepo";
 import { startMemoryLog } from "./service/memoryMonitor";
 
 let shuttingDown = false;
+
+// docker da stop_grace_period (30 s en docker-compose.yml) antes de matar el
+// proceso: todo el apagado tiene que entrar ahi, o no se registra el apagado y
+// cada deploy aparece como una caida.
+const SHUTDOWN_DEADLINE_MS = 25_000;
+// La ingesta no se espera entera (ver Scheduler.stop): solo un momento, por si
+// esta por terminar.
+const INGEST_WAIT_MS = 3_000;
+// Visitas abiertas: hasta LINK_CHECK_TIMEOUT_MS (15 s) mas el cierre de Chromium.
+const WORKER_WAIT_MS = 18_000;
 
 async function main() {
   await assertDbConnection();
@@ -52,23 +62,39 @@ async function main() {
   else log.warn("worker: deshabilitado (WORKER_ENABLED=false)");
 
   // docker stop manda SIGTERM: se devuelven a la cola los trabajos sin
-  // empezar y se espera a las visitas abiertas (stop_grace_period en compose).
+  // empezar, se espera a las visitas abiertas y se registra el apagado, todo
+  // dentro de stop_grace_period. La ingesta en curso se corta (se retoma al
+  // arrancar).
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     log.info("app: apagando", { signal });
+    // Red de seguridad: si algo se cuelga, salir antes de que docker mate el proceso.
+    setTimeout(() => {
+      log.warn("app: el apagado no termino a tiempo, se sale igual", { deadlineMs: SHUTDOWN_DEADLINE_MS });
+      process.exit(0);
+    }, SHUTDOWN_DEADLINE_MS).unref();
     server.close();
     settingsStore.stopPolling();
     policiesCache.stopPolling();
+    let ingestDone = true;
     try {
-      await scheduler.stop();
-      await processingWorker.stop();
+      ingestDone = await scheduler.stop(INGEST_WAIT_MS);
+      if (!(await settlesWithin(processingWorker.stop(), WORKER_WAIT_MS))) {
+        log.warn("worker: visitas abiertas sin terminar al apagar (vuelven a la cola al vencer la reserva)");
+      }
       await recordStop();
-      await pool.end();
-      await reportsPool.end();
+      // Con una ingesta cortada sus conexiones siguen ocupadas y pool.end()
+      // esperaria: se sale directo (MySQL deshace la transaccion abierta y
+      // suelta el lock de ingesta al cerrarse la conexion).
+      if (ingestDone) {
+        await pool.end();
+        await reportsPool.end();
+      }
     } catch (err) {
       log.error("app: error en el apagado", { error: errorMessage(err) });
     }
+    log.info("app: apagado", { ingestCut: !ingestDone });
     process.exit(0);
   };
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
