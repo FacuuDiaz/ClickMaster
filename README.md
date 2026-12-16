@@ -651,6 +651,7 @@ reiniciar. Las principales:
 | `RESULTS_RETENTION_DAYS` | 0 | Purga de `sms_link_checks` y `sync_runs`; `sms_processing` nunca se purga |
 | `SCHEDULER_ENABLED` / `WORKER_ENABLED` | true | Para apagar una de las dos partes |
 | `ADMIN_TOKEN` | vacío | Bearer para los endpoints |
+| `APP_MEM_LIMIT` / `APP_SHM_SIZE` / `NODE_HEAP_MB` / `MYSQL_BUFFER_POOL` | 3500m / 2gb / 1536 / 2G | Recursos de los containers (`docker-compose.yml`). La app no se autoescala: al cambiar el servidor se ajustan en `.env` y `make up`. Ej. 6 núcleos / 15 GB: 8g / 3gb / 2048 / 3G con `CHECK_CONCURRENCY=5` |
 
 ## Tablas
 

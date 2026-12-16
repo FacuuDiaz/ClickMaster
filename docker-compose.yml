@@ -4,16 +4,17 @@ services:
     container_name: click-master
     ports:
       - "127.0.0.1:${APP_PORT:-3000}:3000"   # solo localhost; exponer vía reverse proxy si hace falta
-    # El servidor tiene 4 nucleos / 7,8 GB y MySQL corre en la misma maquina:
-    # app 3,5 GB + MySQL ~2,5 GB (buffer pool 2 GB) + sistema ~1,5 GB.
+    # Tamanos segun el servidor, desde .env (ver "Recursos del servidor" en
+    # .env.example). Los defaults son para 4 nucleos / 7,8 GB con MySQL en la
+    # misma maquina: app 3,5 GB + MySQL ~2,5 GB (buffer pool 2 GB) + sistema.
     # Chromium usa /dev/shm por cada pagina abierta: crece con CHECK_CONCURRENCY.
-    shm_size: "2gb"
-    mem_limit: 3500m
+    shm_size: "${APP_SHM_SIZE:-2gb}"
+    mem_limit: ${APP_MEM_LIMIT:-3500m}
     env_file:
       - .env
     environment:
       # Heap de Node con margen dentro del limite del container (Chromium usa el resto).
-      NODE_OPTIONS: "--max-old-space-size=1536"
+      NODE_OPTIONS: "--max-old-space-size=${NODE_HEAP_MB:-1536}"
     networks:
       - backend    # para hablar con mysql
       - frontend   # para salir a internet (si la app lo necesita)
@@ -35,7 +36,7 @@ services:
     container_name: click-master-mysql
     # El default (128 MB) no alcanza para sms_processing / sms_link_checks con
     # millones de filas: las consultas del worker y del dashboard iban a disco.
-    command: ["--innodb-buffer-pool-size=2G"]
+    command: ["--innodb-buffer-pool-size=${MYSQL_BUFFER_POOL:-2G}"]
     environment:
       MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
       MYSQL_DATABASE: ${DB_NAME}
